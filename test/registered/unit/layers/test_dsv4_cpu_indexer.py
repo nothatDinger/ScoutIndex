@@ -634,6 +634,9 @@ class TestC4CPUIndexer(unittest.TestCase):
         cache = object.__new__(decode_index_dma.DMADecodeIndexCache)
         cache.host_views = [(x,)] * 21
         cache.slots = cache.host_views[:2]
+        cache.ready = [Mock(), Mock()]
+        cache.device = x.device
+        cache.module = SimpleNamespace(current_stream=lambda _: active)
         backend = C4IndexerBackendMixin()
         batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
         layer = Mock(fuse_wqa_wkv=True, alt_streams=[kv, core, attn_q])
@@ -698,7 +701,13 @@ class TestC4CPUIndexer(unittest.TestCase):
                     ),
                     q,
                 )
-        self.assertEqual(recorder.register_eager_call.call_count, 44)
+        # Acquire records the wait inside the consumer graph. Only start,
+        # one release per CSA layer, and the final join remain eager.
+        self.assertEqual(recorder.register_eager_call.call_count, 23)
+        self.assertEqual(
+            main.wait_event.call_args_list,
+            [call(cache.ready[i % 2]) for i in range(21)],
+        )
         q.record_stream.assert_called_with(main)
 
     def test_cpu_topk_uses_live_inputs_on_each_replay(self):
@@ -855,6 +864,8 @@ class TestC4CPUIndexer(unittest.TestCase):
             patch.object(bcg, "get_device_module", return_value=torch.cpu),
         ):
             cache = decode_index_dma.DMADecodeIndexCache([(host,)], 64, [host])
+            cache.plan_ready = Mock(wraps=cache.plan_ready)
+            plans = cache.plan_ready.record
 
             def capture(plan_rows=None):
                 graph = bcg.BreakableCUDAGraph()
@@ -898,40 +909,40 @@ class TestC4CPUIndexer(unittest.TestCase):
             lengths.add_(1)  # 515 full tokens still expose just 128 C4 rows.
             replay()
             self.assertIs(cache.ranges, first_ranges)
-            self.assertEqual((sync.call_count, len(copies)), (1, 1))
+            self.assertEqual((plans.call_count, len(copies)), (1, 1))
 
             # Reordering the batch preserves each owner's visible page count.
             rows.copy_(rows.flip(0))
             table.copy_(table.flip(0))
             lengths.copy_(lengths.flip(0))
             replay()
-            self.assertEqual((sync.call_count, len(copies)), (1, 1))
+            self.assertEqual((plans.call_count, len(copies)), (1, 1))
 
             lengths.add_(1)  # At 516 tokens the first row on the new page exists.
             replay()
-            self.assertEqual(sync.call_count, 2)
+            self.assertEqual(plans.call_count, 2)
             self.assertEqual(copies[-1], [[2, 3]])  # Only the newly visible page.
             replay()
-            self.assertEqual((sync.call_count, len(copies)), (2, 2))
+            self.assertEqual((plans.call_count, len(copies)), (2, 2))
 
             # Rewriting an existing prefix can change both page IDs and bytes.
             table[1, 1] = 5
             host[7].fill_(99)
             replay(revision=1)
-            self.assertEqual(sync.call_count, 3)
+            self.assertEqual(plans.call_count, 3)
             self.assertEqual(copies[-1], [[2, 3], [5, 6], [7, 8]])
             self.assertTrue(cache.slots[0][0][7].eq(99).all())
 
             # A recycled row at the same lengths must reload its first layer.
             host[7].fill_(11)
             replay(generation=2, revision=1)
-            self.assertEqual(sync.call_count, 4)
+            self.assertEqual(plans.call_count, 4)
             self.assertEqual(copies[-1], [[2, 3], [5, 6], [7, 8]])
             self.assertTrue(cache.slots[0][0][7].eq(11).all())
 
             cache.prepare_forward(None)  # An intervening prefill skips the indexer.
             replay(generation=2, revision=1)
-            self.assertEqual(sync.call_count, 5)
+            self.assertEqual(plans.call_count, 5)
             self.assertEqual(copies[-1], [[2, 3], [5, 6], [7, 8]])
 
             # Abandon a started step before release. Its cleared warm mask
@@ -945,13 +956,13 @@ class TestC4CPUIndexer(unittest.TestCase):
             cache.start_step(pool, table, lengths, lengths_in_full_tokens=True)
             host[7].fill_(33)
             replay(generation=2, revision=1)
-            self.assertEqual(sync.call_count, 6)
+            self.assertEqual(plans.call_count, 6)
             self.assertTrue(cache.slots[0][0][7].eq(33).all())
 
             # With no scheduler snapshot, live GPU metadata remains authoritative.
             table[1, 1] = 6
             graph.replay()
-            self.assertEqual(sync.call_count, 7)
+            self.assertEqual(plans.call_count, 7)
             self.assertEqual(copies[-1], [[2, 3], [6, 8]])
             self.assertTrue(cache.slots[0][0][1].eq(0).all())
 
@@ -974,6 +985,142 @@ class TestC4CPUIndexer(unittest.TestCase):
             replay()
             self.assertEqual(copies[-1], [[6, 8]])
             self.assertEqual(cache.count.item(), 2)
+            sync.assert_not_called()
+
+    def test_dma_release_reuses_slot_handles_and_respects_restore_fence(self):
+        hosts = [torch.zeros((8, 16), dtype=torch.uint8) for _ in range(6)]
+        pool = SimpleNamespace(
+            sources_by_ratio={4: range(1, 13, 2)},
+            layer_transfer_counter=None,
+            wait_layer_transfer=Mock(),
+        )
+        with patch.object(decode_index_dma, "_dma_module"):
+            cache = decode_index_dma.DMADecodeIndexCache(
+                [(h,) for h in hosts], 64, hosts
+            )
+        cache.ranges = torch.tensor([[1, 2], [6, 7]])
+        cache._prefetch_ranges = Mock()
+        cache._transfer_stream = 10
+        cache._slot_handles = [(cache.slots[i][0], 20 + i, 30 + i) for i in range(2)]
+        for layer in range(3):
+            cache.release(pool, layer)
+            i = layer % 2
+            cache._prefetch_ranges.assert_called_with(
+                hosts[layer + 2], cache.slots[i][0], cache.ranges, 10, 20 + i, 30 + i
+            )
+        pool.wait_layer_transfer.assert_not_called()
+        pool.layer_transfer_counter = object()
+        cache.release(pool, 3)
+        pool.wait_layer_transfer.assert_called_once_with(11)
+        self.assertEqual(cache._prefetch_ranges.call_count, 3)
+        cache.copy_ranges.assert_called_once()
+        self.assertIs(cache.copy_ranges.call_args.args[0], hosts[5])
+
+    def test_dma_pending_plan_uses_live_pages_until_readback_finishes(self):
+        # Never publish the first plan. A row is recycled while the CPU is
+        # still behind, then the second plan becomes usable in mid-forward.
+        hosts = [
+            torch.arange(8 * 16, dtype=torch.uint8).reshape(8, 16) + i for i in range(4)
+        ]
+        pool = SimpleNamespace(
+            sources_by_ratio={4: range(4)}, wait_layer_transfer=Mock()
+        )
+        rows = torch.tensor([1])
+        table = torch.tensor([[2, 4]], dtype=torch.int32)
+        lengths = torch.tensor([512], dtype=torch.int32)
+
+        def copy_ranges(src, dst, ranges):
+            for first, end in ranges.tolist():
+                dst[first:end].copy_(src[first:end])
+
+        with (
+            patch.object(
+                copy_kernel,
+                "_collect_index_pages",
+                InterpretedFunction(copy_kernel._collect_index_pages.fn),
+            ),
+            patch.object(
+                copy_kernel,
+                "_load_index_pages",
+                InterpretedFunction(copy_kernel._load_index_pages.fn),
+            ),
+            patch.object(
+                decode_index_dma,
+                "_dma_module",
+                return_value=SimpleNamespace(copy_index_page_ranges=copy_ranges),
+            ),
+        ):
+            cache = decode_index_dma.DMADecodeIndexCache(
+                [(h,) for h in hosts], 64, hosts
+            )
+            cache.plan_ready = Mock()
+            cache.plan_ready.query.return_value = False
+            cache._load_pages = Mock(wraps=cache._load_pages)
+
+            def step(generation, ready_at=None):
+                cache.prepare_forward(
+                    frozenset({(1, generation)}),
+                    rows=rows,
+                    full_lengths=lengths,
+                    mapping_revision=0,
+                )
+                cache.start_step(pool, table, lengths, lengths_in_full_tokens=True)
+                for layer, host in enumerate(hosts):
+                    (slot,) = cache.acquire(layer)
+                    torch.testing.assert_close(slot[table], host[table])
+                    if layer == ready_at:
+                        cache.plan_ready.query.return_value = True
+                    cache.release(pool, layer)
+                    cache.finish_layer(layer)
+
+            step(1)
+            self.assertIsNone(cache.ranges)
+            self.assertEqual(cache._load_pages.call_count, 5)
+            table.copy_(torch.tensor([[1, 6]]))
+            step(2, ready_at=0)
+            self.assertEqual(cache._load_pages.call_count, 7)
+            self.assertEqual(cache.ranges.tolist(), [[1, 2], [6, 7]])
+            step(2)
+            self.assertEqual(cache.plan_ready.record.call_count, 2)
+            self.assertEqual(cache._load_pages.call_count, 7)
+            cache.plan_ready.synchronize.assert_not_called()
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.version.hip is None, "requires NVIDIA DMA"
+    )
+    def test_dma_native_submissions_on_nondefault_stream(self):
+        module = decode_index_dma._dma_module()
+        host = torch.empty((8, 8448), dtype=torch.uint8, pin_memory=True)
+        host.copy_(torch.arange(1, 9)[:, None])
+        compute, transfer = torch.cuda.Stream(), torch.cuda.Stream()
+        released, ready = torch.cuda.Event(), torch.cuda.Event(external=True)
+        released.record(transfer)
+        ready.record(transfer)
+        actual, expected = [], []
+        with torch.cuda.stream(compute):
+            slot = torch.empty_like(host, device="cuda")
+            # Reuse both events and the slot without synchronizing between loads.
+            for runs in ([[0, 2], [4, 5], [6, 8]], [], [[1, 4]]):
+                ranges = torch.tensor(runs, dtype=torch.int64).reshape(-1, 2)
+                slot.zero_()
+                module.prefetch_index_page_ranges(
+                    host,
+                    slot,
+                    ranges,
+                    transfer.cuda_stream,
+                    released.cuda_event,
+                    ready.cuda_event,
+                )
+                compute.wait_event(ready)
+                actual.append(slot.clone())
+                ref = torch.zeros_like(host)
+                for first, end in runs:
+                    ref[first:end].copy_(host[first:end])
+                expected.append(ref)
+            torch.testing.assert_close(torch.stack(actual).cpu(), torch.stack(expected))
+            for invalid in ([[0, 2], [1, 3]], [[1, 2], [6, 9]]):
+                with self.assertRaisesRegex(RuntimeError, "index DMA"):
+                    module.copy_index_page_ranges(host, slot, torch.tensor(invalid))
 
     def test_dma_ranges_and_backend_validation(self):
         for mask, expected in (

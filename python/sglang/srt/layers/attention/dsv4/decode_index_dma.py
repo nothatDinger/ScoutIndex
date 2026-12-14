@@ -20,7 +20,10 @@ def _dma_module():
     return load_jit(
         "dsv4_index_page_dma",
         cuda_files=["kvcacheio/index_page_dma.cuh"],
-        cuda_wrappers=[("copy_index_page_ranges", "copy_index_page_ranges")],
+        cuda_wrappers=[
+            ("copy_index_page_ranges", "copy_index_page_ranges"),
+            ("prefetch_index_page_ranges", "prefetch_index_page_ranges"),
+        ],
     )
 
 
@@ -34,9 +37,9 @@ class DMADecodeIndexCache(DecodeIndexCache):
     needs_eager_transfers = True
 
     # A full graph would freeze memcpy addresses from the dummy capture batch.
-    # Reissue the fork, waits and join on the live streams at each replay.
+    # Keep submissions and the final join eager. The stable slot-ready events
+    # are external waits inside the consumer graphs.
     start_step = eager_on_graph(DecodeIndexCache.start_step)
-    _wait_ready = eager_on_graph(DecodeIndexCache._wait_ready)
     _join_transfer_stream = eager_on_graph(DecodeIndexCache._join_transfer_stream)
 
     def __init__(self, host_views, page_size, host_buffers):
@@ -49,7 +52,26 @@ class DMADecodeIndexCache(DecodeIndexCache):
         self.host_seen = torch.empty_like(self.seen, **host)
         self.host_warm = torch.empty_like(self.warm_pages, **host)
         self.host_track = torch.empty_like(self.track_step, **host)
-        self.copy_ranges = _dma_module().copy_index_page_ranges
+        self.plan_ready = self.module.Event()
+        self.ranges = None
+        self._empty_ranges = torch.empty((0, 2), dtype=torch.int64, device="cpu")
+        module = _dma_module()
+        self.copy_ranges = module.copy_index_page_ranges
+        self._prefetch_ranges = None
+        if self.device.type == "cuda":
+            self._prefetch_ranges = module.prefetch_index_page_ranges
+            self._transfer_stream = self.stream.cuda_stream
+            self._slot_handles = []
+            for (dst,), released, ready in zip(
+                self.slots, self.released, self.ready, strict=True
+            ):
+                # PyTorch creates the native handles on first record. Keep
+                # their owners on the cache for the lifetime of every replay.
+                released.record(self.stream)
+                ready.record(self.stream)
+                self._slot_handles.append(
+                    (dst.view(torch.uint8), released.cuda_event, ready.cuda_event)
+                )
         self._mapping_revision = None
         # Consume scheduler metadata once, on the actual eager call or replay.
         self._next_page_counts = None
@@ -88,8 +110,30 @@ class DMADecodeIndexCache(DecodeIndexCache):
 
     @eager_on_graph
     def release(self, pool, layer):
+        upcoming = layer + len(self.slots)
+        # A pending plan is polled only once, in _load_host on the slow path.
+        if (
+            upcoming < len(self.host_views)
+            and self.ranges is not None
+            and self._prefetch_ranges is not None
+            and getattr(pool, "layer_transfer_counter", None) is None
+        ):
+            dst, released, ready = self._slot_handles[layer % len(self.slots)]
+            self._prefetch_ranges(
+                self.host_buffers[upcoming],
+                dst,
+                self.ranges,
+                self._transfer_stream,
+                released,
+                ready,
+            )
+            return
+
+        # External restores need the pool's layer fence on the transfer stream.
+        # The tail also handles next-token prefetch and odd-stage relocation.
         super().release(pool, layer)
-        if layer == self.tail_layer and self.track_tail:
+        if layer == self.tail_layer:
+            # Only scheduler-owned steps have a reusable layout.
             self._tail_layout = self._step_layout
         if layer == len(self.host_views) - 1:
             # The last release also orders the odd-stage relocation to slot 0.
@@ -114,8 +158,7 @@ class DMADecodeIndexCache(DecodeIndexCache):
         if self._step_layout is not None and self._step_layout == previous:
             # pages/count/seen and the CPU ranges still describe the live union.
             # The completed tail already placed every first-layer page in slot 0.
-            self.track_tail = True
-            self.missing_ranges = self.ranges[:0]
+            self.missing_ranges = self._empty_ranges
             self.missing_count.zero_()
             return
 
@@ -123,8 +166,16 @@ class DMADecodeIndexCache(DecodeIndexCache):
         self.host_seen.copy_(self.seen, non_blocking=True)
         self.host_warm.copy_(self.warm_pages, non_blocking=True)
         self.host_track.copy_(self.track_step, non_blocking=True)
-        # Resolve physical addresses on a miss. All layers share these ranges.
-        self.stream.synchronize()
+        # Reads and any subsequent overwrite use the same transfer stream.
+        # Re-recording the event supersedes an unconsumed, older plan.
+        self.plan_ready.record(self.stream)
+        self.ranges = self.missing_ranges = None
+
+    def _ranges_ready(self):
+        if self.ranges is not None:
+            return True
+        if not self.plan_ready.query():
+            return False
         visible = self.host_seen.numpy() != 0
         self.track_tail = bool(self.host_track.item())
         self.ranges = _page_ranges(visible)
@@ -137,13 +188,23 @@ class DMADecodeIndexCache(DecodeIndexCache):
                 visible.size,
                 self.ranges.size(0),
             )
-        self.missing_ranges = (
-            _page_ranges(visible & (self.host_warm.numpy() == 0))
-            if self.track_tail
-            else self.ranges
-        )
+        if self.missing_ranges is None:
+            self.missing_ranges = (
+                _page_ranges(visible & (self.host_warm.numpy() == 0))
+                if self.track_tail
+                else self.ranges
+            )
+        return True
 
     def _load_host(self, layer, destination, *, missing=False, enabled=None):
+        if missing and self.missing_ranges is self._empty_ranges:
+            return
+        if not self._ranges_ready():
+            # The live device page list is ready in stream order. Gather from
+            # the mapped host view while the pinned masks are still in flight.
+            return super()._load_host(
+                layer, destination, missing=missing, enabled=enabled
+            )
         if enabled is not None and not self.track_tail:
             return
         ranges = self.missing_ranges if missing else self.ranges

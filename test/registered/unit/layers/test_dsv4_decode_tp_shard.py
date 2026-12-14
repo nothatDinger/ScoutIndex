@@ -106,14 +106,25 @@ def _check_decode(rank, world, device, stack):
         views.append((view,))
         originals.append(host.clone())
     cache = dma.DMADecodeIndexCache(views, page, hosts)
-    copied_pages = []
-    copy_ranges = cache.copy_ranges
+    dma_ranges, device_plans = [], []
 
-    def record(src, dst, ranges):
-        copied_pages.extend(i for a, b in ranges.tolist() for i in range(a, b))
-        copy_ranges(src, dst, ranges)
+    def track_ranges(submit):
+        def record(src, dst, ranges, *args):
+            dma_ranges.append(ranges)
+            submit(src, dst, ranges, *args)
 
-    cache.copy_ranges = record
+        return record
+
+    gather = cache._load_pages
+
+    def track_gather(src, dst, ids, count, *, enabled):
+        device_plans.append((ids, count))
+        gather(src, dst, ids, count, enabled=enabled)
+
+    cache.copy_ranges = track_ranges(cache.copy_ranges)
+    if cache._prefetch_ranges is not None:
+        cache._prefetch_ranges = track_ranges(cache._prefetch_ranges)
+    cache._load_pages = track_gather
     backend = object.__new__(v4.DeepseekV4AttnBackend)
     backend.present_ratios, backend.low_ratios = (4,), ()
     backend.has_c4, backend.has_c128 = True, False
@@ -298,7 +309,7 @@ def _check_decode(rank, world, device, stack):
                 graph = bcg.BreakableCUDAGraph()
                 with bcg.BreakableCUDAGraphCapture(graph, stream=torch.cuda.Stream()):
                     step()
-                assert len(graph._break_fns) == 2 + 2 * layers
+                assert len(graph._break_fns) == 2 + layers
                 run = graph.replay
 
             for i, live in enumerate((bs, bs, bs, bs - 1)):
@@ -312,7 +323,8 @@ def _check_decode(rank, world, device, stack):
                     )  # Same owners and lengths, new shard membership.
                 lengths[live:].fill_(1)  # The last rank can have only padding.
                 prepare_forward(live)
-                copied_pages.clear()
+                dma_ranges.clear()
+                device_plans.clear()
                 run()
                 result = (logical.cpu().sort().values, physical.cpu().sort().values)
                 if overlap:
@@ -321,8 +333,19 @@ def _check_decode(rank, world, device, stack):
                 expected_pages = table[
                     order.cpu()[rows.start : min(rows.stop, live)]
                 ].flatten()
+                # Read device plans only after replay so collecting the test
+                # evidence cannot force an early switch from gather to DMA.
+                copied_pages = [
+                    p
+                    for runs in dma_ranges
+                    for a, b in runs.tolist()
+                    for p in range(a, b)
+                ]
+                for ids, count in device_plans:
+                    copied_pages.extend(ids[: count.item()].tolist())
                 assert set(copied_pages) == set(expected_pages.tolist())
                 if i == 1:
+                    assert not device_plans
                     assert len(copied_pages) == layers * expected_pages.numel()
                 # Every rank retained every new host row before ownership moved.
                 for host in hosts:

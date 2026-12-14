@@ -68,11 +68,13 @@ Set `SGLANG_DSV4_C4_INDEX_H2D_BACKEND` before launching the server to select how
 | --- | --- | --- |
 | `triton` (default) | CUDA, ROCm, XPU | Copies the selected pages with the Triton index kernel. |
 | `hisparse` | CUDA, ROCm | Reuses HiSparse's planned-copy kernel. Each item is one packed index page, including scales. |
-| `dma` | NVIDIA CUDA | Coalesces adjacent visible pages and issues `cudaMemcpyAsync` from pinned host memory on the transfer stream. Consecutive single-token decode steps reuse the page ranges while request ownership and the visible pages stay stable. |
+| `dma` | NVIDIA CUDA | Coalesces adjacent pages in pinned host memory. For disjoint ranges, it uses `cudaMemcpyBatchAsync` when available on CUDA 12.8 or later. It uses `cudaMemcpyAsync` for a single range or when batching is unavailable. |
 
 For example, run `export SGLANG_DSV4_C4_INDEX_H2D_BACKEND=dma` before your usual HiSparse launch command. DMA uses breakable decode graphs to submit the current batch's transfers on the transfer stream at every replay. Eager decode also supports DMA.
 
-For stable single-token decode, DMA reuses the CPU ranges and the device page list without reading back the masks or synchronizing the transfer stream for planning. The first newly visible C4 page, a change in request ownership, or a rewrite of the request table triggers a fresh plan. Each CSA layer still transfers its own index keys and scales. For a throughput comparison, use the same decode graph backend, concurrent request limit, batch, and sequence lengths for each transport.
+For stable single-token decode, DMA reuses the CPU ranges and the device page list. A newly visible C4 page, a change in request ownership, or a rewrite of the request table triggers a fresh plan. While the CPU reads back the new page masks asynchronously, the GPU uses the current device page list to gather keys from mapped host memory. Subsequent layers use DMA as soon as the ranges are available.
+
+Each CSA layer still transfers its own index keys and scales. For a throughput comparison, use the same decode graph backend, concurrent request limit, batch, and sequence lengths for each transport.
 
 To split FP8 DMA preload and scoring by request during decode, set both variables before launching the server.
 
@@ -93,7 +95,7 @@ For a C4 preparation A/B on NVIDIA CUDA, use `--cuda-graph-backend-decode breaka
 | `0` | Serial preparation | Serial preparation |
 | `1` | Standard multi-stream preparation | Attention Q, KV and core compression overlap the index query and weight projections within one graph segment. |
 
-In the DMA overlap run, the capture stream joins the preparation streams before the index compressor acquires its slot. The slot release after scoring starts the next prefetch on the transfer stream. With 21 local CSA layers, both DMA settings use 44 eager index callbacks per step.
+In the DMA overlap run, the capture stream joins the preparation streams before the index compressor acquires its slot. The graph waits for an external CUDA event before the compressor accesses the slot. Releasing the slot after scoring starts the next prefetch on the transfer stream. With 21 local CSA layers, both DMA settings use 23 eager index callbacks per step (one start, 21 releases, and one final join).
 
 With decode TP sharding enabled, set `SGLANG_DSV4_HISPARSE_DECODE_TP_SHARD_Q=1` to project the index queries and weights for the rows owned by each rank. With the standard BF16 or native FP8 linears, TP4 and batch size 64, this projects 16 rows per rank. The index compressor still appends all 64 rows and each rank swaps attention KV for all 64 requests. Adapter-wrapped linears, other quantizers and cached full-batch quantized inputs keep full-batch projections and use sharded scoring. The option defaults to `0` and can be measured independently of preparation overlap.
 

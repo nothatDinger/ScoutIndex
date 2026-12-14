@@ -46,7 +46,12 @@ class DecodeIndexCache:
         self.module = torch.get_device_module(self.device)
         with torch.accelerator.device_index(self.device.index):
             self.stream = self.module.Stream()
-        self.ready = [self.module.Event() for _ in self.slots]
+        # DMA records readiness outside the graph. Its consumer must wait on
+        # the live event at replay, at the original index-compressor boundary.
+        external = self.needs_eager_transfers and self.device.type == "cuda"
+        event_kwargs = {"external": True} if external else {}
+        self.ready = [self.module.Event(**event_kwargs) for _ in self.slots]
+        self.released = [self.module.Event() for _ in self.slots]
         # Only the page IDs and count change across batches and graph replays.
         self.pages = prototype.new_empty((prototype.size(0),), dtype=torch.int32)
         self.seen = torch.empty_like(self.pages)
@@ -150,7 +155,9 @@ class DecodeIndexCache:
         upcoming = layer + len(self.slots)
         # The last MQA read has been submitted. Top-K and attention can proceed
         # while the copy stream refills the released slot.
-        self.stream.wait_stream(self.module.current_stream(self.device))
+        released = self.released[layer % len(self.slots)]
+        released.record(self.module.current_stream(self.device))
+        self.stream.wait_event(released)
         with self.module.stream(self.stream):
             if upcoming < len(self.host_views):
                 self._prefetch(pool, upcoming)
