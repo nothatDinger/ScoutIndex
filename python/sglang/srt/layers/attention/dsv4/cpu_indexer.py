@@ -10,6 +10,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import cache, partial
 from pathlib import Path
+from time import perf_counter_ns
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
@@ -20,6 +21,7 @@ from sglang.srt.layers.attention.dsv4.row_shard import RowShard
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
 )
+from sglang.srt.model_executor.runner_utils.c4_timing import current_c4_sample
 from sglang.srt.model_executor.step_span_utils import detailed_annotations_enabled
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.nvtx_utils import (
@@ -191,6 +193,8 @@ class CPUDecodeIndexer:
         self.ahead_scoring = envs.SGLANG_DEBUG_INDEX_AHEAD_SCORING.get()
         if self.ahead_scoring == "auto":
             self.ahead_scoring = default_ahead_scoring
+        self._time_c4 = default_ahead_scoring == self.ahead_scoring == "target_main"
+        self._sample = None
         if self.ahead_scoring not in ("early_worker", "target_worker", "target_main"):
             raise ValueError(
                 "SGLANG_DEBUG_INDEX_AHEAD_SCORING expects auto, early_worker, "
@@ -237,6 +241,10 @@ class CPUDecodeIndexer:
         compressed_seq_lens: torch.Tensor,
         write_locs: torch.Tensor | None,
     ) -> None:
+        self._sample = current_c4_sample.get() if self._time_c4 else None
+        if self._sample is not None:
+            self._sample.prepare_start.record()
+            started = perf_counter_ns()
         self.lengths = compressed_seq_lens.reshape(-1).tolist()
         pages = -(-max(self.lengths, default=0) // self.page_size)
         self.page_table = page_table[:, :pages].to(device="cpu", dtype=torch.int32)
@@ -252,6 +260,9 @@ class CPUDecodeIndexer:
                 min(length, first * self.page_size)
                 for length, first in zip(self.lengths, first_busy)
             ]
+        if self._sample is not None:
+            self._sample.prepare_ms = (perf_counter_ns() - started) * 1e-6
+            self._sample.ready.record()
 
     @eager_on_graph
     @profile_method("c4_index.stage_query", nvtx_enabled=NVTX_FORWARD_ENABLED)
@@ -284,6 +295,7 @@ class CPUDecodeIndexer:
             self.lengths[rows.start : min(num_reqs, rows.stop)],
             out_shape,
             layer_id=prediction.layer_id if prediction is not None else layer_id,
+            sample=self._sample,
         )
         if prediction is None:
             self.row_slice, self.pending = rows, pending
@@ -389,8 +401,19 @@ class CPUDecodeIndexer:
         else:
             pending, prediction.query = prediction.query, None
             assert pending is not None
+        timing = pending.timing
         writes_done = None
-        if pending.rows and out.device.type != "cpu":
+        if timing is not None:
+            # Reuse the actual writer event. The next main-stream marker is
+            # immediately before the local indices are submitted to the GPU.
+            timing.writer.record()
+            writes_done = timing.writer
+            self._sample.used.append(timing)
+            timing.data["predicted"] = prediction is not None
+            timing.data["staged_next"] = next_query is not None
+            timing.data["threads"] = self.num_threads
+            started = perf_counter_ns()
+        elif pending.rows and out.device.type != "cpu":
             # Recorded on every replay, immediately after the compressor segment
             # was launched. Recording does not block the CPU on the writer.
             writes_done = (
@@ -405,6 +428,9 @@ class CPUDecodeIndexer:
             # Copy on the side stream while the host scores the current layer.
             # Publish this layer's writer before any next-layer transfer fence.
             self.stage_query.run_eager(*next_query)
+        if timing is not None:
+            score_started = perf_counter_ns()
+            timing.data["next_stage_ms"] = (score_started - started) * 1e-6
         if prediction is None:
             finish = pending.score_history(
                 self.page_table[self.row_slice],
@@ -436,7 +462,14 @@ class CPUDecodeIndexer:
         indices = finish()
         # The next GPU segment consumes this buffer at its captured address.
         with forward_nvtx_range("c4_index.submit_indices"):
+            if timing is not None:
+                submitted = perf_counter_ns()
+                timing.data["submit_ns"] = submitted
+                timing.data["cpu_ms"] = (submitted - score_started) * 1e-6
+                timing.submit.record()
             out.copy_(indices, non_blocking=True)
+            if timing is not None:
+                timing.copied.record()
 
 
 @cache
@@ -502,6 +535,7 @@ class _CPUIndexQuery:
         out_shape: tuple[int, int],
         *,
         layer_id: int | None = None,
+        sample=None,
     ):
         self.layer_id = layer_id
         self.host_buffers = host_buffers
@@ -513,6 +547,7 @@ class _CPUIndexQuery:
             for row, length in enumerate(self.lengths)
             if length > out_shape[1]
         ]
+        self.timing = sample.stage(layer_id, self.rows) if sample is not None else None
         self._writes_done: torch.Event | None = None
         self._writes_submitted = False
         self.query_ready = None
@@ -530,6 +565,8 @@ class _CPUIndexQuery:
             forward_nvtx_range("c4_index.submit_query"),
             device_module.stream(copy_stream),
         ):
+            if self.timing is not None:
+                self.timing.q_begin.record(copy_stream)
             if isinstance(q, tuple):
                 packed, scales = q
                 self.q = (
@@ -539,7 +576,12 @@ class _CPUIndexQuery:
             else:
                 self.q = _copy_to_host(q, copy_stream)
             self.weights = _copy_to_host(weights, copy_stream)
-            self.query_ready = copy_stream.record_event()
+            if self.timing is not None:
+                self.timing.q_end.record(copy_stream)
+                self.timing.query_copied = True
+                self.query_ready = self.timing.q_end
+            else:
+                self.query_ready = copy_stream.record_event()
 
     def publish_writes(self, event: torch.Event | None) -> None:
         # A synchronous CPU writer needs no event. Before publication, even
@@ -586,9 +628,14 @@ class _CPUIndexQuery:
                 torch.arange(length, device="cpu", out=result[row, :length])
         if not self.rows:
             return lambda: result
+        timing = self.timing
         if self.query_ready is not None:
             with forward_nvtx_range("c4_index.wait_query"):
+                if timing is not None:
+                    started = perf_counter_ns()
                 self.query_ready.synchronize()
+                if timing is not None:
+                    timing.data["q_wait_ms"] = (perf_counter_ns() - started) * 1e-6
 
         with forward_nvtx_range("c4_index.prepare_inputs"):
             payload, split_scales = self.host_buffers
@@ -612,9 +659,14 @@ class _CPUIndexQuery:
             length = end - start
             name = f"c4_index.score slots={length}" if detailed else "c4_index.score"
             with forward_nvtx_range(name):
-                return score(
+                if timing is not None:
+                    started = perf_counter_ns()
+                logits = score(
                     q_row, w_row, keys, scales, pages, length, values, num_threads, out
                 )
+                if timing is not None:
+                    timing.data["score_ms"] += (perf_counter_ns() - started) * 1e-6
+                return logits
 
         def select(row, logits):
             if num_init_tokens:
@@ -622,7 +674,11 @@ class _CPUIndexQuery:
             if num_local_tokens:
                 logits[-num_local_tokens:] = float("inf")
             with forward_nvtx_range("c4_index.select"):
+                if timing is not None:
+                    started = perf_counter_ns()
                 result[row].copy_(logits.topk(topk, sorted=False).indices)
+                if timing is not None:
+                    timing.data["select_ms"] += (perf_counter_ns() - started) * 1e-6
 
         # Preserve logical order for the single final TopK, including score ties.
         # Only keep partial logits for rows encountered while the writer is busy.
@@ -651,10 +707,18 @@ class _CPUIndexQuery:
                 else "c4_index.finish"
             )
             with forward_nvtx_range(name):
+                if timing is not None:
+                    timing.data["deferred"] = len(deferred)
                 if deferred and not writes_ready and not self._writes_ready():
                     assert self._writes_done is not None
                     with forward_nvtx_range("c4_index.wait_key_writes"):
+                        if timing is not None:
+                            started = perf_counter_ns()
                         self._writes_done.synchronize()
+                        if timing is not None:
+                            timing.data["k_wait_ms"] = (
+                                perf_counter_ns() - started
+                            ) * 1e-6
                 # Release each row's buffer after selection, including rows that
                 # need to grow past the single reserved page.
                 while deferred:

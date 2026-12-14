@@ -309,6 +309,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     num_prefilled_input_skips = 0
     # SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW, read in __init__.
     _skip_glued_replay_view = False
+    _c4_timing = None
 
     def __init__(
         self,
@@ -543,6 +544,22 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
         # Select device capabilities before allocating static inputs.
         self.backend = resolve_decode_backend(self)
+        timing_dir = envs.SGLANG_DSV4_C4_TIMING_DIR.get()
+        if (
+            timing_dir
+            and self.device_module is torch.cuda
+            and not model_runner.is_draft_worker
+        ):
+            from sglang.srt.model_executor.runner_utils.c4_timing import C4Timing
+
+            rank = (
+                torch.distributed.get_rank()
+                if torch.distributed.is_initialized()
+                else 0
+            )
+            self._c4_timing = C4Timing(
+                timing_dir, envs.SGLANG_DSV4_C4_TIMING_EVERY.get(), rank
+            )
 
         # --- buffers ---------------------------------------------------
         logits_buffer_rows = self._next_token_logits_buffer_capacity_rows(
@@ -2182,7 +2199,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if shared_read_ends is SharedReadEnds.PRE_REPLAY:
                 self._publish_read_done(in_graph=False)
 
-            output = self.backend.replay(self._replay_graph_key, forward_batch)
+            if self._c4_timing is not None and forward_batch.forward_mode.is_decode():
+                output = self._c4_timing.replay(
+                    self.backend,
+                    self._replay_graph_key,
+                    forward_batch,
+                    self.model_runner.forward_pass_id,
+                )
+            else:
+                output = self.backend.replay(self._replay_graph_key, forward_batch)
 
             if shared_read_ends is SharedReadEnds.IN_REPLAY:
                 self._publish_read_done(in_graph=True)

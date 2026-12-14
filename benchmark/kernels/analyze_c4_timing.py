@@ -1,0 +1,183 @@
+"""Summarize sampled DeepSeek V4 decode replays from one TP group per directory."""
+
+import argparse
+import json
+import math
+from collections import defaultdict
+from pathlib import Path
+from statistics import mean, median
+
+LAYER_TIMES = (
+    "preceding_ms",
+    "gap_ms",
+    "h2d_ms",
+    "next_stage_ms",
+    "d2h_ms",
+    "cpu_ms",
+    "q_wait_ms",
+    "k_wait_ms",
+    "score_ms",
+    "select_ms",
+)
+
+
+def read_groups(directory, bs, tp, skip):
+    groups = defaultdict(dict)
+    sources = {}
+    for path in sorted(directory.glob("c4-rank*-pid*.jsonl")):
+        with path.open(encoding="utf-8") as f:
+            for line in f:
+                row = json.loads(line)
+                if row["bs"] != bs:
+                    continue
+                rank = row["rank"]
+                if sources.setdefault(rank, path) != path:
+                    raise ValueError(f"Mixed runs in {directory} for rank {rank}")
+                group = groups[row["forward"]]
+                if rank in group:
+                    raise ValueError(
+                        f"Duplicate forward {row['forward']} on rank {rank}"
+                    )
+                group[rank] = row
+    if len(sources) != tp:
+        raise ValueError(
+            f"Found {len(sources)} ranks for bs={bs} in {directory}, expected {tp}"
+        )
+    complete = []
+    for fid, group in sorted(groups.items()):
+        if len(group) != tp:
+            continue
+        rows = [group[r] for r in sorted(group)]
+        shapes = {
+            (
+                r["bucket"],
+                r["length_sum"],
+                r["backend"],
+                tuple(layer["layer"] for layer in r.get("layers", [])),
+            )
+            for r in rows
+        }
+        if len(shapes) != 1:
+            raise ValueError(
+                f"Inconsistent rank metadata at forward {fid} in {directory}"
+            )
+        if complete and len(rows[0].get("layers", [])) != len(
+            complete[0][0].get("layers", [])
+        ):
+            raise ValueError(f"Inconsistent CSA count at forward {fid} in {directory}")
+        complete.append(rows)
+    trimmed = complete[skip:]
+    if not trimmed:
+        raise ValueError(f"No complete steps after --skip {skip} in {directory}")
+    return trimmed, len(groups) - len(complete)
+
+
+def step_metrics(rows):
+    """Reduce each complete step separately. TP ranks run concurrently."""
+    values = {}
+    for metric in ("period_ms", "graph_ms", "probe_ms"):
+        values[metric] = median(r[metric] for r in rows)
+    values["probe_minus_graph_ms"] = values["probe_ms"] - values["graph_ms"]
+    if not rows[0].get("layers"):
+        return values
+    for metric in ("head_ms", "prepare_ms", "prepare_gap_ms", "tail_ms"):
+        values[metric] = median(r[metric] for r in rows)
+    for metric in LAYER_TIMES:
+        totals = [sum(layer[metric] for layer in r["layers"]) for r in rows]
+        values[metric] = median(totals)
+        if metric in ("cpu_ms", "gap_ms"):
+            values["max_rank_" + metric] = max(totals)
+    values["first_gap_ms"] = median(r["layers"][0]["gap_ms"] for r in rows)
+    return values
+
+
+def print_stats(name, samples):
+    values = sorted(samples)
+    p95 = values[math.ceil(0.95 * len(values)) - 1]
+    print(f"{name:27} {mean(values):9.3f} {median(values):9.3f} {p95:9.3f}")
+
+
+def summarize(directory, bs, tp, skip):
+    groups, dropped = read_groups(directory, bs, tp, skip)
+    steps = [step_metrics(group) for group in groups]
+    first = groups[0][0]
+    lengths = [
+        g[0]["length_sum"] / bs for g in groups if g[0]["length_sum"] is not None
+    ]
+    print(f"\n{directory}  {first['backend']}  BS={bs}  TP={tp}")
+    print(
+        f"{len(steps)} complete samples, {dropped} unmatched, {skip} warmup samples excluded"
+    )
+    if lengths:
+        print(f"Average sequence length range {min(lengths):.1f} to {max(lengths):.1f}")
+    if first.get("layers"):
+        layers = first["layers"]
+        print(
+            f"{len(layers)} CSA, {sum(lay['predicted'] for lay in layers)} predicted, "
+            f"{sum(lay['staged_next'] for lay in layers)} next transfers in TopK, "
+            f"{layers[0]['threads']} threads/rank"
+        )
+        scored = [
+            lay
+            for group in groups
+            for row in group
+            for lay in row["layers"]
+            if lay["rows"]
+        ]
+        if scored:
+            print(
+                f"Per scored layer and rank: mean {mean(s['slots'] for s in scored):.1f} slots, "
+                f"{mean(s['deferred'] > 0 for s in scored):.1%} deferred, "
+                f"{mean(s['k_wait_ms'] > 0 for s in scored):.1%} entered K wait"
+            )
+    print(f"{'ms per step':27} {'mean':>9} {'p50':>9} {'p95':>9}")
+    for name in steps[0]:
+        print_stats(name, [s[name] for s in steps])
+    if first.get("layers"):
+        print("\nPer-rank p50 of step totals (ms)")
+        print("rank       gap       cpu     score    q_wait    k_wait")
+        for records in zip(*groups, strict=True):
+            row = [
+                median(sum(layer[k] for layer in r["layers"]) for r in records)
+                for k in ("gap_ms", "cpu_ms", "score_ms", "q_wait_ms", "k_wait_ms")
+            ]
+            print(f"{records[0]['rank']:4}" + "".join(f"{v:10.3f}" for v in row))
+        skew = []
+        gaps = defaultdict(list)
+        for group in groups:
+            for layers in zip(*(r["layers"] for r in group), strict=True):
+                stamps = [item["submit_ns"] for item in layers]
+                skew.append((max(stamps) - min(stamps)) * 1e-6)
+                gaps[layers[0]["layer"]].append(
+                    median(item["gap_ms"] for item in layers)
+                )
+        print(f"\n{len(gaps)} CSA layers, per-layer milliseconds")
+        print_stats("host_submit_skew_ms", skew)
+        for layer in sorted(gaps, key=lambda i: median(gaps[i]), reverse=True)[:5]:
+            print_stats(f"layer {layer} gap_ms", gaps[layer])
+    return mean(s["period_ms"] for s in steps)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directories", type=Path, nargs="+")
+    parser.add_argument("--tp", type=int, default=4)
+    parser.add_argument("--bs", type=int, default=32)
+    parser.add_argument(
+        "--skip", type=int, default=3, help="Discard first N aligned samples per run"
+    )
+    args = parser.parse_args()
+    if args.tp < 1 or args.bs < 1 or args.skip < 0:
+        parser.error("--bs and --tp must be positive, --skip must be nonnegative")
+    try:
+        times = [summarize(d, args.bs, args.tp, args.skip) for d in args.directories]
+    except (KeyError, OSError, ValueError) as error:
+        parser.error(str(error))
+    if len(times) > 1:
+        print("\nMean decode period relative to first directory")
+        for d, ms in zip(args.directories, times, strict=True):
+            print(f"{d}  {ms:.3f} ms  delta {ms - times[0]:+.3f} ms")
+
+
+if __name__ == "__main__":
+    main()

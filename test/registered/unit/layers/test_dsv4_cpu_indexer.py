@@ -1,3 +1,4 @@
+import json
 import unittest
 from contextlib import nullcontext
 from functools import partial
@@ -38,6 +39,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     breakable_cuda_graph as bcg,
 )
+from sglang.srt.model_executor.runner_utils import c4_timing
 from sglang.test.ci.ci_register import (
     register_amd_ci,
     register_cpu_ci,
@@ -51,7 +53,68 @@ register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd")
 register_xpu_ci(est_time=30, suite="extra-test-1-gpu-xpu")
 
 
+class _FakeEvent:
+    """A device clock with no synchronization method."""
+
+    clock = 0
+    complete = True
+
+    def record(self):
+        _FakeEvent.clock += 1
+        self.time = _FakeEvent.clock
+
+    def query(self):
+        return self.complete
+
+    def elapsed_time(self, other):
+        assert self.query() and other.query()
+        return other.time - self.time
+
+
 class TestC4CPUIndexer(unittest.TestCase):
+    def test_sample_only_consecutive_decode_and_defer_readout(self):
+        with TemporaryDirectory() as tmp, patch.object(c4_timing, "_event", _FakeEvent):
+            timing = c4_timing.C4Timing(tmp, 5, 0)
+            key = SimpleNamespace(size=32)
+            batch = SimpleNamespace(batch_size=32, seq_lens_sum=1000)
+            backend = Mock()
+            backend.replay.return_value = object()
+
+            def run(fid):
+                value = timing.replay(backend, key, batch, fid)
+                self.assertIs(value, backend.replay.return_value)
+                self.assertIsNone(c4_timing.current_c4_sample.get())
+
+            run(5)
+            run(7)  # Forward 6 was a prefill.
+            run(10)
+            batch.batch_size = 30  # Same padded bucket.
+            run(11)
+            run(12)
+            self.assertIsNone(timing.pending)
+            for fid in (15, 16, 17):
+                run(fid)
+            timing.probe_end.complete = False
+            run(18)
+            self.assertFalse(timing.path.exists())
+            timing.probe_end.complete = True
+            run(19)
+            saved = json.loads(timing.path.read_text())
+            self.assertEqual(saved["forward"], 17)
+            self.assertEqual(saved["bs"], 30)
+            self.assertEqual(saved["period_ms"], 2)
+            self.assertEqual(saved["graph_ms"], 1)
+            self.assertEqual(saved["probe_ms"], 1)
+            self.assertNotIn("layers", saved)
+            self.assertEqual(backend.replay.call_count, 10)
+            run(20)
+            run(21)
+            backend.replay.side_effect = RuntimeError("failed replay")
+            with self.assertRaisesRegex(RuntimeError, "failed replay"):
+                run(22)
+            self.assertIsNone(c4_timing.current_c4_sample.get())
+            self.assertIsNone(timing.pending)
+
     def test_automatic_budget_counts_only_allowed_physical_cores(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -261,6 +324,58 @@ class TestC4CPUIndexer(unittest.TestCase):
                 if length == 65:
                     expected[-1] = 64
                 self.assertEqual(outputs.flatten().tolist(), expected)
+
+            # Reuse the 21-CSA capture, including zero-row and nonempty
+            # samples. Timing must leave the graph and all selections intact.
+            with (
+                TemporaryDirectory() as tmp,
+                patch.object(c4_timing, "_event", _FakeEvent),
+                patch.object(bcg, "get_device_module", return_value=torch.cpu),
+            ):
+                probe = c4_timing.C4Timing(tmp, 5, 0)
+                wrapper = SimpleNamespace(replay=lambda key, fb: graph.replay())
+                key = SimpleNamespace(size=1)
+                for base, length in ((5, 64), (10, 0)):
+                    lengths.fill_(length)
+                    for fid in range(base, base + 4):
+                        probe.replay(
+                            wrapper,
+                            key,
+                            SimpleNamespace(batch_size=1, seq_lens_sum=length * 4),
+                            fid,
+                        )
+                        self.assertEqual(
+                            outputs.flatten().tolist(),
+                            list(range(count)) if length else [-1] * count,
+                        )
+                samples = [
+                    json.loads(line) for line in probe.path.read_text().splitlines()
+                ]
+                self.assertEqual(len(samples), 2)
+                for sample, slots in zip(samples, (64, 0), strict=True):
+                    self.assertEqual(len(sample["layers"]), count)
+                    self.assertEqual(
+                        sample["probe_ms"],
+                        sample["head_ms"]
+                        + sample["prepare_gap_ms"]
+                        + sum(
+                            layer["preceding_ms"] + layer["gap_ms"] + layer["h2d_ms"]
+                            for layer in sample["layers"]
+                        )
+                        + sample["tail_ms"],
+                    )
+                    for i, layer in enumerate(sample["layers"]):
+                        self.assertEqual(layer["layer"], 2 * i)
+                        self.assertEqual(layer["predicted"], i > 0)
+                        self.assertEqual(
+                            layer["staged_next"], mode != "baseline" and i < count - 1
+                        )
+                        self.assertEqual(layer["slots"], slots)
+                        self.assertEqual(layer["gap_ms"], 1)
+                        self.assertEqual(layer["h2d_ms"], 1)
+                        self.assertEqual(layer["d2h_ms"], 0)
+                        self.assertEqual(layer["k_wait_ms"], 0)
+                        self.assertEqual(layer["select_ms"] > 0, bool(slots))
 
     def test_graph_resolution_for_hisparse_flash(self):
         arch = "DeepseekV4ForCausalLM"
@@ -1166,6 +1281,25 @@ class TestC4CPUIndexer(unittest.TestCase):
             outputs.cpu().sort(dim=-1).values.tolist(),
             [[[13, 65], [-1, 0]], [[14, 65], [-1, 0]]],
         )
+        if device == "cuda":
+            with TemporaryDirectory() as tmp:
+                probe = c4_timing.C4Timing(tmp, 5, 0)
+                wrapper = SimpleNamespace(replay=lambda key, fb: graph.replay())
+                key = SimpleNamespace(size=2)
+                batch.batch_size, batch.seq_lens_sum = 2, 268
+                for fid in (5, 6, 7):
+                    probe.replay(wrapper, key, batch, fid)
+                self.assertEqual(
+                    outputs.cpu().sort(dim=-1).values.tolist(),
+                    [[[13, 65], [-1, 0]], [[14, 65], [-1, 0]]],
+                )
+                probe.replay(wrapper, key, batch, 8)
+                saved = json.loads(probe.path.read_text())
+                self.assertEqual(len(saved["layers"]), 2)
+                for layer in saved["layers"]:
+                    self.assertGreaterEqual(layer["d2h_ms"], 0)
+                    self.assertGreaterEqual(layer["gap_ms"], 0)
+                    self.assertGreaterEqual(layer["h2d_ms"], 0)
 
 
 if __name__ == "__main__":
