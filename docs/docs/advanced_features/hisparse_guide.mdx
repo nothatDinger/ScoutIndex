@@ -86,6 +86,20 @@ On GLM, a background CPU worker starts scoring the predicted query. Prediction f
 
 Each target layer writes its index keys from its actual input, scores any pages that may have changed and completes TopK before attention consumes the indices. Predictions can change the selected positions and generated output. The default is `0`.
 
+#### Comparing DeepSeek V4 decode graph schedules
+
+For DeepSeek V4 HiSparse with `SGLANG_INDEX_LAYER_AHEAD=1`, breakable decode graphs and `SGLANG_DEBUG_INDEX_AHEAD_SCORING=target_main`, set `SGLANG_DSV4_C4_INDEX_GRAPH_MODE` before starting the server. Restart for each run so the graphs are recaptured. The counts below assume 21 local CSA layers and no unrelated breaks.
+
+| Mode | Next CSA query | Breaks | Graph segments |
+| --- | --- | ---: | ---: |
+| `baseline` (default) | Project after the current TopK and submit the copy in a separate break. | 43 | 44 |
+| `split` | Project before the current key write, insert a bare break, then submit the copy in the current TopK callback. | 43 | 44 |
+| `fused` | Use the same order as `split` and omit the bare break. | 23 | 24 |
+
+In `fused`, one break prepares metadata, one stages the first CSA's own query, and each CSA has one CPU TopK break. The first 20 TopK callbacks also launch the next query transfer. The target layer still scores its own keys, and tensor-parallel ranks gather the resulting indices in the following GPU segment.
+
+Hold the batch, sequence lengths, TP layout and CPU thread budget fixed. Compare steady-state decode step latency for `split` and `fused` to estimate the cost of 20 extra graph boundaries at the selected locations. Compare `baseline` and `fused` for the total effect of rescheduling and reducing breaks.
+
 ## Server Arguments
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>

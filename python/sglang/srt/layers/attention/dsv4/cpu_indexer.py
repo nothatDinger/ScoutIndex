@@ -10,7 +10,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import cache, partial
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 
@@ -94,6 +94,18 @@ class IndexPrediction:
             batch.index_prediction = None
             return prediction
         return None
+
+
+class _QueryStage(NamedTuple):
+    """Arguments retained by a TopK break for the next CSA's query copy."""
+
+    q: IndexerQuery
+    weights: torch.Tensor
+    pool: DeepSeekV4TokenToKVPool | GLMIndexKeyCache
+    layer_id: int
+    num_reqs: int
+    out_shape: tuple[int, int]
+    prediction: IndexPrediction
 
 
 def _physical_core_count(affinity: set[int], cpu_root: Path) -> int:
@@ -308,11 +320,14 @@ class CPUDecodeIndexer:
         preshuffle,
         weight_scale,
         cache_layer_id=None,
-    ):
+        stage_with_topk: bool = False,
+    ) -> _QueryStage | None:
         prediction = IndexPrediction(
             layer_id, (q, weights), fp8_dtype, preshuffle, weight_scale
         )
-        self.stage_query(
+        # Keep tensor arguments visible to the graph recorder. The target drops
+        # prediction.operands during capture, before the first replay.
+        stage_args = _QueryStage(
             q,
             weights,
             pool,
@@ -321,7 +336,10 @@ class CPUDecodeIndexer:
             out_shape,
             prediction,
         )
+        if not stage_with_topk:
+            self.stage_query(*stage_args)
         batch.index_prediction = prediction
+        return stage_args if stage_with_topk else None
 
     def write_topk(
         self,
@@ -331,6 +349,7 @@ class CPUDecodeIndexer:
         preshuffle: bool,
         weight_scale: float,
         prediction: IndexPrediction | None = None,
+        next_query: _QueryStage | None = None,
     ) -> None:
         shard = self._shard_for(out.size(0))
         local = (
@@ -344,6 +363,7 @@ class CPUDecodeIndexer:
             preshuffle=preshuffle,
             weight_scale=weight_scale,
             prediction=prediction,
+            next_query=next_query,
         )
         if prediction is not None:
             prediction.operands = None
@@ -362,6 +382,7 @@ class CPUDecodeIndexer:
         preshuffle: bool,
         weight_scale: float,
         prediction: IndexPrediction | None = None,
+        next_query: _QueryStage | None = None,
     ) -> None:
         if prediction is None:
             pending, self.pending = self.pending, None
@@ -380,6 +401,10 @@ class CPUDecodeIndexer:
         # Publish this replay's writer before joining the scoring worker. It
         # can now score a full row as soon as the actual key writes are visible.
         pending.publish_writes(writes_done)
+        if next_query is not None:
+            # Copy on the side stream while the host scores the current layer.
+            # Publish this layer's writer before any next-layer transfer fence.
+            self.stage_query.run_eager(*next_query)
         if prediction is None:
             finish = pending.score_history(
                 self.page_table[self.row_slice],

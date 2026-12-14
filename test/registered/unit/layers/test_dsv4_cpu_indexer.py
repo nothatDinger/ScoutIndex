@@ -167,6 +167,101 @@ class TestC4CPUIndexer(unittest.TestCase):
         self.assertEqual(backend.forward_indexer_compressor.call_count, 2)
         self.assertIsNone(batch.index_prediction)
 
+    def test_csa_query_handoff_shares_the_source_topk_break(self):
+        count = 21
+        table = torch.tensor([[1, 2]], dtype=torch.int32)
+        lengths = torch.zeros(1, dtype=torch.int32)
+        inputs = torch.zeros(count, 1, 1, 128).to(FP8_DTYPE)
+        weights = torch.ones(1, 1)
+        outputs = torch.full((count, 1, 1), -99, dtype=torch.int32)
+        buffers = torch.zeros(count, 3, 64 * 132, dtype=torch.uint8)
+        buffers[:, :, 64 * 128 :].view(torch.float32).fill_(1)
+        keys = buffers[:, :, : 64 * 128].view(FP8_DTYPE).view(count, 3, 64, 128)
+        layers = []
+        for i in range(count):
+            keys[i, 1, i, 0] = 4
+            keys[i, 1, i + 1, 1] = 5
+            layers.append(
+                SimpleNamespace(
+                    layer_id=2 * i,
+                    use_fp4_indexer=False,
+                    weight_scale=1,
+                    compressor=object(),
+                )
+            )
+            if i:
+                target = SimpleNamespace(
+                    layer_id=2 * i,
+                    indexer=layers[i],
+                    predict_index_query=lambda x, pos, i=i: (inputs[i], weights),
+                )
+                layers[i - 1].next_index_attention = lambda target=target: target
+
+        backend = C4IndexerBackendMixin()
+        backend._forward_prepare_normal = Mock(return_value=(inputs[0], weights))
+        backend.forward_indexer_compressor = Mock()
+        backend.token_to_kv_pool = SimpleNamespace(
+            layer_mapping={2 * i: DeepSeekV4LayerItem(4, i) for i in range(count)},
+            get_host_index_k_buffers=lambda layer: (buffers[layer // 2], None),
+        )
+        backend.hisparse_coordinator = SimpleNamespace(
+            swap_in_selected_pages=lambda top_k_result, **_: top_k_result
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE, req_pool_indices=torch.tensor([0])
+        )
+        core = SimpleNamespace(
+            positions=torch.tensor([259]), c4_sparse_page_indices=outputs[0]
+        )
+        for mode in ("baseline", "split", "fused"):
+            graph = bcg.BreakableCUDAGraph()
+            recorder = Mock(
+                retain_for_replay=bcg._weak_ref_if_tensor,
+                register_eager_call=graph._break_fns.append,
+                end_current_segment=lambda: graph._segments.append(Mock()),
+            )
+            lengths.zero_()
+            with (
+                envs.SGLANG_DSV4_C4_INDEX_GRAPH_MODE.override(mode),
+                envs.SGLANG_DEBUG_INDEX_AHEAD_SCORING.override("target_main"),
+                bcg.use_breakable_capture_recorder(recorder),
+            ):
+                backend.forward_metadata = SimpleNamespace(
+                    core_metadata=core,
+                    indexer_metadata=PagedIndexerMetadata(
+                        256,
+                        64,
+                        table,
+                        lengths,
+                        True,
+                        cpu_decode=True,
+                        cpu_write_locs=torch.tensor([128]),
+                    ),
+                )
+                for i, indexer in enumerate(layers):
+                    core.c4_sparse_raw_indices = outputs[i]
+                    backend.forward_c4_indexer(weights, weights, indexer, batch)
+            recorder.end_current_segment()
+            self.assertIsNone(batch.index_prediction)
+            self.assertEqual(
+                len(graph._break_fns), count + 2 if mode == "fused" else 2 * count + 1
+            )
+            self.assertEqual(len(graph._segments), len(graph._break_fns) + 1)
+
+            # Replay with new queries, a newly written K, then an empty row.
+            for dim, length in ((0, 64), (1, 65), (0, 0)):
+                inputs.zero_()
+                inputs[..., dim] = 1
+                lengths.fill_(length)
+                keys[-1, 2, 0, 1] = 8
+                outputs.fill_(-99)
+                with patch.object(bcg, "get_device_module", return_value=torch.cpu):
+                    graph.replay()
+                expected = [i + dim for i in range(count)] if length else [-1] * count
+                if length == 65:
+                    expected[-1] = 64
+                self.assertEqual(outputs.flatten().tolist(), expected)
+
     def test_graph_resolution_for_hisparse_flash(self):
         arch = "DeepseekV4ForCausalLM"
         for (
@@ -914,6 +1009,15 @@ class TestC4CPUIndexer(unittest.TestCase):
         "requires accelerator graphs and a mapped host allocation",
     )
     def test_decode_graph_replays_index_store_cpu_topk_and_gpu_consumer(self):
+        for mode in ("baseline", "split", "fused"):
+            with (
+                self.subTest(mode=mode),
+                envs.SGLANG_DSV4_C4_INDEX_GRAPH_MODE.override(mode),
+                envs.SGLANG_DEBUG_INDEX_AHEAD_SCORING.override("target_main"),
+            ):
+                self._check_decode_graph_replay(mode)
+
+    def _check_decode_graph_replay(self, mode):
         device = "cuda" if torch.cuda.is_available() else "xpu"
         device_module = torch.get_device_module(device)
         before_pool = device_module.memory_allocated()
@@ -1036,6 +1140,7 @@ class TestC4CPUIndexer(unittest.TestCase):
                 stream=device_module.Stream(),
             ):
                 step()
+            self.assertEqual(len(graph._break_fns), 4 if mode == "fused" else 5)
 
         # First replay grows beyond the dummy capture lengths. The next replay
         # swaps physical pages, appends different keys, and activates a padded row.

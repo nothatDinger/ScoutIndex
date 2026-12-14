@@ -55,7 +55,9 @@ from sglang.srt.layers.attention.mqa_logits_utils import (
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    break_graph,
+    get_breakable_capture_recorder,
     is_in_breakable_cuda_graph,
 )
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
@@ -901,6 +903,44 @@ class C4IndexerBackendMixin:
                     forward_batch.req_pool_indices.numel(),
                     raw_indices.shape,
                 )
+            target_ref = getattr(c4_indexer, "next_index_attention", None)
+            graph_mode = "baseline"
+            if (
+                target_ref is not None
+                and cpu_indexer.ahead_scoring == "target_main"
+                and get_breakable_capture_recorder() is not None
+            ):
+                graph_mode = envs.SGLANG_DSV4_C4_INDEX_GRAPH_MODE.get()
+                if graph_mode not in ("baseline", "split", "fused"):
+                    raise ValueError(
+                        "SGLANG_DSV4_C4_INDEX_GRAPH_MODE expects baseline, split or fused"
+                    )
+            stage_with_topk = graph_mode != "baseline"
+
+            def predict_next():
+                target = target_ref()
+                pred_q, pred_weights = target.predict_index_query(x, positions)
+                return cpu_indexer.predict(
+                    forward_batch,
+                    target.layer_id,
+                    pred_q,
+                    pred_weights,
+                    token_to_kv_pool,
+                    raw_indices.shape,
+                    fp8_dtype=FP8_DTYPE,
+                    preshuffle=aiter_can_use_preshuffle_paged_mqa(),
+                    weight_scale=target.indexer.weight_scale,
+                    stage_with_topk=stage_with_topk,
+                )
+
+            # The next projection only needs this CSA's input. Schedule it
+            # before this layer's writer to share the host callback and keep
+            # the AllGather in the consumer graph.
+            next_query = predict_next() if stage_with_topk else None
+            if graph_mode == "split":
+                # Control for segmentation cost with identical work on each
+                # side of the boundary and the same CPU callback schedule.
+                break_graph()
             if not skip_compressor:
                 self.forward_indexer_compressor(
                     x=x,
@@ -914,22 +954,10 @@ class C4IndexerBackendMixin:
                 preshuffle=aiter_can_use_preshuffle_paged_mqa(),
                 weight_scale=c4_indexer.weight_scale,
                 prediction=prediction,
+                next_query=next_query,
             )
-            target_ref = getattr(c4_indexer, "next_index_attention", None)
-            if target_ref is not None:
-                target = target_ref()
-                pred_q, pred_weights = target.predict_index_query(x, positions)
-                cpu_indexer.predict(
-                    forward_batch,
-                    target.layer_id,
-                    pred_q,
-                    pred_weights,
-                    token_to_kv_pool,
-                    raw_indices.shape,
-                    fp8_dtype=FP8_DTYPE,
-                    preshuffle=aiter_can_use_preshuffle_paged_mqa(),
-                    weight_scale=target.indexer.weight_scale,
-                )
+            if target_ref is not None and not stage_with_topk:
+                predict_next()
         else:
             try:
                 self._score_c4_indexer_on_device(

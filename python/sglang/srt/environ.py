@@ -2219,6 +2219,9 @@ class Envs:
     # Diagnostic control for predicted queries. All three modes stage the same Q
     # early. Only the thread and start time of its CPU history scoring change.
     SGLANG_DEBUG_INDEX_AHEAD_SCORING = EnvStr("auto")
+    # C4 target_main capture schedule. "split" adds a bare graph boundary
+    # to "fused" while preserving its projection, copy and scoring order.
+    SGLANG_DSV4_C4_INDEX_GRAPH_MODE = EnvStr("baseline")
     # OpenMP threads per rank for HiSparse C4 decode scoring. Zero divides the
     # available CPU budget among this node's model workers.
     SGLANG_DSV4_CPU_INDEXER_THREADS = EnvInt(0)
