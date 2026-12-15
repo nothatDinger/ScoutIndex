@@ -258,7 +258,10 @@ class PagedIndexerMetadata:
 
     def __post_init__(self, cpu_write_locs):
         if self.cpu_decode:
-            self.cpu_indexer = CPUDecodeIndexer(self.compressed_page_size)
+            self.cpu_indexer = CPUDecodeIndexer(
+                self.compressed_page_size,
+                use_amx=envs.SGLANG_DSV4_CPU_INDEXER_AMX.get(),
+            )
             self.cpu_indexer.prepare(
                 self.page_table, self.compressed_seq_lens, cpu_write_locs
             )

@@ -49,3 +49,36 @@ The sampler uses three consecutive decode forwards of the same batch and bucket 
 - Layer timings are summed within each rank before taking the median across ranks for each forward. The script also prints per-rank totals, the maximum rank totals and the spread of CPU submission timestamps across ranks (`host_submit_skew_ms`, single host). This spread is a clue to imbalance. It does not measure collective runtime.
 
 Compare the GPU and fused decode periods before attributing any end-to-end gap to decode. A large main-stream gap together with small CPU waits points to scoring or selection finishing late. A small gap with long preceding intervals warrants a closer look at TP collectives, KV traffic and other GPU work. CPU waiting for a writer can coincide with useful GPU work.
+
+## Compare AMX-BF16 and AVX-512 scoring
+
+This optional DeepSeek V4 CPU decode path supports 32 or 64 index heads of dimension 128. It uses 16-key AMX tiles, FP32 accumulation, ReLU and FP32 head weighting. The input layout stays paged FP8 or FP4. Each scoring call packs the query once and unpacks only the current key tiles into BF16 scratch buffers. Existing CPU Top-K selection, TP gathering, prediction and graph scheduling stay in place.
+
+Use a Linux x86-64 host with AMX-TILE, AMX-BF16, AVX512F, AVX512BW, AVX512_BF16 and Linux XTILEDATA permission. Use GCC 12+ or Clang 16+ with OpenMP and an AMX-capable assembler. A virtual machine must expose the CPU features to the guest.
+
+First run a paired microbenchmark in the server environment. This builds both native extensions before timing starts and warms the build cache for workers using the same cache directory. Each pair scores the same 8 rows of 8,653 keys per row, rotating through 21 layers. The benchmark includes query packing and key decoding. It times only the scoring calls and checks the selected sets outside the timed section. It stops with the reason if AMX is unavailable.
+
+```bash
+python benchmark/kernels/bench_cpu_indexer.py --amx --threads 11 --rounds 64
+python benchmark/kernels/bench_cpu_indexer.py --amx --threads 11 --rounds 64 --fp4
+```
+
+For the server comparison, keep the CPU offload and fused settings above in both runs. Restart the server for each setting, with a fresh directory for each run.
+
+```bash
+# First launch
+export SGLANG_DSV4_CPU_INDEXER_AMX=0
+export SGLANG_DSV4_C4_TIMING_DIR=/tmp/c4-avx512
+```
+
+```bash
+# Second launch
+export SGLANG_DSV4_CPU_INDEXER_AMX=1
+export SGLANG_DSV4_C4_TIMING_DIR=/tmp/c4-amx
+```
+
+```bash
+python benchmark/kernels/analyze_c4_timing.py /tmp/c4-avx512 /tmp/c4-amx --tp 4 --bs 32
+```
+
+The default is off. The server builds the AMX extension only when requested. If the build, runtime probe or head count check fails, the server logs a warning and uses the original CPU scorer. Check the analyzer's AMX-BF16 count for the scored layers across ranks. Compare `score_ms`, `gap_ms` and `period_ms` in that order, then repeat with sampling disabled for end-to-end throughput. A faster scorer can still be hidden by other work. BF16 input conversion and changes to reduction order can affect close scores and Top-K ties. Validate task accuracy on representative prompts before deploying.

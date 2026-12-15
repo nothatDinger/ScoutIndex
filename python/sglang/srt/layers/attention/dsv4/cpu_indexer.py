@@ -186,9 +186,11 @@ class CPUDecodeIndexer:
         num_init_tokens: int = 0,
         num_local_tokens: int = 0,
         default_ahead_scoring: str = "target_main",
+        use_amx: bool = False,
     ):
         self.num_init_tokens = num_init_tokens
         self.num_local_tokens = num_local_tokens
+        self.use_amx = use_amx
         self.page_size = page_size
         self.ahead_scoring = envs.SGLANG_DEBUG_INDEX_AHEAD_SCORING.get()
         if self.ahead_scoring == "auto":
@@ -296,6 +298,7 @@ class CPUDecodeIndexer:
             out_shape,
             layer_id=prediction.layer_id if prediction is not None else layer_id,
             sample=self._sample,
+            use_amx=self.use_amx,
         )
         if prediction is None:
             self.row_slice, self.pending = rows, pending
@@ -473,16 +476,37 @@ class CPUDecodeIndexer:
 
 
 @cache
-def _cpu_kernel():
+def _cpu_kernel(*, amx: bool = False):
     from sglang.srt.utils.cpp_extension_loader import load_extension_with_recovery
 
+    # Keep the original binary independent of AMX toolchain support. Both
+    # variants use the same page table checks and tensor ABI.
+    flags = ["-O3", "-fopenmp"]
+    if amx:
+        flags.append("-DSGLANG_BUILD_C4_AMX")
     return load_extension_with_recovery(
-        "sglang_c4_cpu_indexer",
+        "sglang_c4_cpu_indexer_amx" if amx else "sglang_c4_cpu_indexer",
         [str(Path(__file__).with_suffix(".cpp"))],
-        extra_cflags=["-O3", "-fopenmp"],
+        extra_cflags=flags,
         extra_ldflags=["-fopenmp"],
         with_cuda=False,
     )
+
+
+@cache
+def _amx_enabled(heads: int) -> bool:
+    if heads not in (32, 64):
+        reason = f"unsupported head count {heads}"
+    else:
+        try:
+            reason = _cpu_kernel(amx=True).amx_unavailable_reason()
+        except (ImportError, OSError, RuntimeError) as exc:
+            reason = f"optional AMX extension failed to load: {exc}"
+    if reason:
+        logger.warning("C4 AMX unavailable (%s), using the original CPU scorer", reason)
+        return False
+    logger.info("C4 CPU indexer selected AMX-BF16 scoring for %d heads", heads)
+    return True
 
 
 @cache
@@ -536,8 +560,10 @@ class _CPUIndexQuery:
         *,
         layer_id: int | None = None,
         sample=None,
+        use_amx: bool = False,
     ):
         self.layer_id = layer_id
+        self.use_amx = use_amx
         self.host_buffers = host_buffers
         self.out_shape = out_shape
         self.pin_memory = weights.device.type != "cpu"
@@ -648,7 +674,11 @@ class _CPUIndexQuery:
                 payload, split_scales, page_size, fp4, preshuffle
             )
             values = _value_table(None if fp4 else fp8_dtype)
-            score = _cpu_kernel().fp4_scores if fp4 else _cpu_kernel().fp8_scores
+            amx = self.use_amx and _amx_enabled(query.size(1))
+            kernel = _cpu_kernel(amx=True) if amx else _cpu_kernel()
+            score = kernel.fp4_scores if fp4 else kernel.fp8_scores
+            if timing is not None:
+                timing.data["amx"] = amx
 
         detailed = detailed_annotations_enabled()
 
@@ -748,9 +778,12 @@ def cpu_index_topk(
     preshuffle: bool,
     weight_scale: float,
     num_threads: int = 1,
+    use_amx: bool = False,
 ) -> torch.Tensor:
     """Return compressed token positions per request, padded with -1."""
-    return _CPUIndexQuery(q, weights, host_buffers, lengths, out_shape).topk(
+    return _CPUIndexQuery(
+        q, weights, host_buffers, lengths, out_shape, use_amx=use_amx
+    ).topk(
         page_table,
         page_size=page_size,
         fp8_dtype=fp8_dtype,

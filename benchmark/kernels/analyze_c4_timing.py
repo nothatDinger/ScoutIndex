@@ -125,6 +125,10 @@ def summarize(directory, bs, tp, skip):
             if lay["rows"]
         ]
         if scored:
+            if all("amx" in s for s in scored):
+                print(
+                    f"AMX-BF16 selected on {sum(s['amx'] for s in scored)}/{len(scored)} scored layers across ranks"
+                )
             print(
                 f"Per scored layer and rank: mean {mean(s['slots'] for s in scored):.1f} slots, "
                 f"{mean(s['deferred'] > 0 for s in scored):.1%} deferred, "

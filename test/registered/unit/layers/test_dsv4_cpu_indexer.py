@@ -18,6 +18,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsv4.cpu_indexer import (
     CPUDecodeIndexer,
     IndexPrediction,
+    _amx_enabled,
     _cpu_kernel,
     _CPUIndexQuery,
     _dequantize_query,
@@ -529,6 +530,192 @@ class TestC4CPUIndexer(unittest.TestCase):
                             set(ref.topk(topk).indices.tolist()),
                         )
                     self.assertTrue(result[-1].eq(-1).all())
+
+    def test_amx_opt_in_and_safe_fallback(self):
+        self.addCleanup(_amx_enabled.cache_clear)
+        table = torch.tensor([[0]], dtype=torch.int32)
+        pool = SimpleNamespace(
+            get_host_index_k_buffers=lambda _: (
+                torch.zeros(1, 64 * 132, dtype=torch.uint8),
+                None,
+            )
+        )
+        for enabled, heads, reason, selected in (
+            (False, 64, "", False),
+            (True, 7, "", False),
+            (True, 64, "XTILEDATA unavailable", False),
+            (True, 64, RuntimeError("optional build failed"), False),
+            (True, 64, "", True),
+        ):
+            _amx_enabled.cache_clear()
+            default = SimpleNamespace(
+                fp8_scores=Mock(return_value=torch.arange(18, dtype=torch.float32)),
+            )
+            accelerated = SimpleNamespace(
+                amx_unavailable_reason=Mock(return_value=reason),
+                fp8_scores=Mock(return_value=torch.arange(18, dtype=torch.float32)),
+            )
+
+            def load_kernel(*, amx=False):
+                if amx and isinstance(reason, Exception):
+                    raise reason
+                return accelerated if amx else default
+
+            with (
+                self.subTest(enabled=enabled, heads=heads, reason=reason),
+                envs.SGLANG_DSV4_CPU_INDEXER_AMX.override(enabled),
+                patch(
+                    "sglang.srt.layers.attention.dsv4.cpu_indexer._cpu_kernel",
+                    side_effect=load_kernel,
+                ) as loader,
+            ):
+                idx = PagedIndexerMetadata(
+                    256, 64, table, torch.tensor([18]), True, cpu_decode=True
+                ).cpu_indexer
+                self.assertFalse(CPUDecodeIndexer(64).use_amx)
+                out = torch.empty((1, 2), dtype=torch.int32)
+                for _ in range(2):
+                    idx.stage_query(
+                        torch.zeros(1, heads, 128).to(FP8_DTYPE),
+                        torch.ones(1, heads),
+                        pool,
+                        0,
+                        1,
+                        out.shape,
+                    )
+                    idx.write_topk(
+                        out, fp8_dtype=FP8_DTYPE, preshuffle=False, weight_scale=1
+                    )
+                    self.assertEqual(set(out[0].tolist()), {16, 17})
+                self.assertEqual(
+                    accelerated.fp8_scores.call_count, 2 if selected else 0
+                )
+                self.assertEqual(default.fp8_scores.call_count, 0 if selected else 2)
+                self.assertEqual(loader.call_count, 2 + int(enabled and heads == 64))
+                self.assertEqual(
+                    accelerated.amx_unavailable_reason.call_count,
+                    int(enabled and heads == 64 and not isinstance(reason, Exception)),
+                )
+
+    def test_native_amx_refuses_silent_fallback(self):
+        kernel = _cpu_kernel(amx=True)
+        q = torch.zeros(64, 128)
+        args = (
+            torch.ones(64),
+            torch.zeros(1, 4, 16, 8, 16, dtype=torch.uint8),
+            torch.ones(1, 4, 16, 1),
+            torch.tensor([0], dtype=torch.int32),
+            16,
+            _value_table(FP8_DTYPE),
+        )
+        with self.assertRaisesRegex(RuntimeError, "32 or 64 heads"):
+            kernel.fp8_scores(q[:7], args[0][:7], *args[1:])
+        if kernel.amx_unavailable_reason():
+            with self.assertRaisesRegex(RuntimeError, "AMX unavailable"):
+                kernel.fp8_scores(q, *args)
+        self.assertTrue(_cpu_kernel().fp8_scores(q, *args).eq(0).all())
+
+    def test_amx_request_returns_logical_topk_with_or_without_hardware(self):
+        self.addCleanup(_amx_enabled.cache_clear)
+        # The first physical page appears last and has the largest scales.
+        # Only its first 21 keys are valid. The second request skips scoring.
+        scales = torch.arange(1, 129, dtype=torch.float32).reshape(2, 64).flip(0)
+        for dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
+            with self.subTest(dtype=dtype):
+                keys = torch.ones(2, 64 * 128).to(dtype).view(torch.uint8)
+                payload = torch.cat((keys, scales.view(torch.uint8)), dim=1)
+                result = cpu_index_topk(
+                    torch.ones(2, 64, 128).to(dtype),
+                    torch.ones(2, 64),
+                    (payload, None),
+                    torch.tensor([[1, 0], [1, -1]], dtype=torch.int32),
+                    [85, 2],
+                    (2, 4),
+                    page_size=64,
+                    fp8_dtype=dtype,
+                    preshuffle=False,
+                    weight_scale=1,
+                    use_amx=True,
+                )
+                self.assertEqual(sorted(result[0].tolist()), [81, 82, 83, 84])
+                self.assertEqual(result[1].tolist(), [0, 1, -1, -1])
+
+    def test_amx_paged_logits(self):
+        kernel = _cpu_kernel(amx=True)
+        reason = kernel.amx_unavailable_reason()
+        if reason:
+            self.skipTest(reason)
+        baseline = _cpu_kernel()
+        torch.manual_seed(291)
+        # Integer queries and dyadic keys make the reduction exact. Check
+        # every logit, including a page-aligned suffix and partial last tiles.
+        table = torch.tensor([3, 0, 1, 4, 2], dtype=torch.int32)
+        for heads in (32, 64):
+            q = torch.randint(-3, 4, (heads, 128)).float()
+            weights = torch.randint(-2, 3, (heads,)).float()
+            for fp4 in (False, True):
+                if fp4:
+                    keys = torch.randint(256, (5, 4, 16, 4, 16), dtype=torch.uint8)
+                    scales = torch.randint(125, 130, (5, 4, 16, 4), dtype=torch.uint8)
+                    score, lut = kernel.fp4_scores, _value_table(None)
+                else:
+                    keys = (
+                        torch.randint(-7, 8, (5, 4, 16, 8, 16))
+                        .float()
+                        .to(FP8_DTYPE)
+                        .view(torch.uint8)
+                    )
+                    scales = torch.rand(5, 4, 16, 1)
+                    score, lut = kernel.fp8_scores, _value_table(FP8_DTYPE)
+                original = baseline.fp4_scores if fp4 else baseline.fp8_scores
+                ref = original(q, weights, keys, scales, table, 301, lut)
+                for alternate in (False, True):
+                    if alternate and fp4:
+                        keys = (
+                            keys.permute(0, 3, 1, 2, 4)
+                            .contiguous()
+                            .permute(0, 2, 3, 1, 4)
+                        )
+                        scales = (
+                            scales.permute(0, 3, 2, 1).contiguous().permute(0, 3, 2, 1)
+                        )
+                    elif alternate:
+                        keys = keys.transpose(2, 3).contiguous().transpose(2, 3)
+                    for offset, length in (
+                        (0, 0),
+                        (0, 1),
+                        (0, 15),
+                        (0, 16),
+                        (0, 17),
+                        (0, 301),
+                        (64, 237),
+                    ):
+                        with self.subTest(
+                            heads=heads,
+                            fp4=fp4,
+                            alternate=alternate,
+                            offset=offset,
+                            length=length,
+                        ):
+                            storage = torch.full((length + 2,), -torch.inf)
+                            score(
+                                q,
+                                weights,
+                                keys,
+                                scales,
+                                table[offset // 64 :],
+                                length,
+                                lut,
+                                2,
+                                storage[1:-1],
+                            )
+                            torch.testing.assert_close(
+                                storage[1:-1],
+                                ref[offset : offset + length],
+                                rtol=0,
+                                atol=0,
+                            )
+                            self.assertTrue(storage[[0, -1]].isneginf().all())
 
     def test_tiled_scores_match_single_keys_bit_for_bit(self):
         torch.manual_seed(109)

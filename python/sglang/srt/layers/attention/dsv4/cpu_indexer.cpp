@@ -13,6 +13,10 @@
 #define SGLANG_INDEXER_AVX512 1
 #endif
 
+#ifdef SGLANG_BUILD_C4_AMX
+#include "cpu_indexer_amx.h"
+#endif
+
 namespace {
 constexpr int kHeadDim = 128;
 constexpr int kTile = 16;
@@ -135,6 +139,7 @@ at::Tensor paged_scores(const at::Tensor &query, const at::Tensor &weights,
                 "the scoring length");
   auto logits = out.has_value() ? *out : at::empty({length}, query.options());
   auto *scores = logits.data_ptr<float>();
+#ifndef SGLANG_BUILD_C4_AMX
   auto score = weighted_score;
   int stride = 1;
 #ifdef SGLANG_INDEXER_AVX512
@@ -170,11 +175,23 @@ at::Tensor paged_scores(const at::Tensor &query, const at::Tensor &weights,
     else
       return 1.0f;
   };
+#endif
 
   // GPU model workers set ATen intra-op parallelism to one. Give only this
   // kernel its own team and leave the process-wide thread setting in place.
   const int workers = std::min<int64_t>(
       num_threads, std::max<int64_t>(1, (length + 255) / 256));
+#ifdef SGLANG_BUILD_C4_AMX
+  // Keep this entry strict so benchmarks cannot time a silent fallback.
+  // The server resolves unsupported hosts and shapes before dispatch.
+  TORCH_CHECK(heads == 32 || heads == 64, "C4 AMX needs 32 or 64 heads");
+  const auto &reason = c4_amx::unavailable_reason();
+  TORCH_CHECK(reason.empty(), "C4 AMX unavailable: ", reason);
+#ifdef SGLANG_INDEXER_AMX
+  if (length)
+    c4_amx::run<FP4>(q, w, k, s, table, length, heads, lut, workers, scores);
+#endif
+#else
 #pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
   for (int64_t start = 0; start < length; start += stride) {
 #ifdef SGLANG_INDEXER_AVX512
@@ -198,12 +215,16 @@ at::Tensor paged_scores(const at::Tensor &query, const at::Tensor &weights,
         scores[i] *= factor;
     }
   }
+#endif
   return logits;
 }
 } // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   using namespace pybind11::literals;
+#ifdef SGLANG_BUILD_C4_AMX
+  m.def("amx_unavailable_reason", &c4_amx::unavailable_reason);
+#endif
   auto bind = [&](const char *name, auto fn) {
     m.def(name, fn, "query"_a, "weights"_a, "keys"_a, "scales"_a, "pages"_a,
           "length"_a, "values"_a, "num_threads"_a = 1,
