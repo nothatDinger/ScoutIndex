@@ -2,8 +2,10 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 
 // Keep the extension loadable without AMX. Compile the tile instructions only
@@ -22,6 +24,18 @@
 #endif
 
 namespace c4_amx {
+struct Unavailable : std::runtime_error {
+  explicit Unavailable(const std::string &reason)
+      : std::runtime_error("C4 AMX unavailable: " + reason) {}
+};
+
+#ifdef SGLANG_INDEXER_AMX
+__attribute__((target("xsave"))) inline bool tile_state_enabled() {
+  constexpr uint64_t tiles = (1ull << 17) | (1ull << 18); // XTILECFG, XTILEDATA
+  return (_xgetbv(0) & tiles) == tiles;
+}
+#endif
+
 inline std::string probe() {
 #ifdef SGLANG_INDEXER_AMX
   unsigned a, b, c, d;
@@ -33,8 +47,12 @@ inline std::string probe() {
       !__get_cpuid_count(7, 1, &a, &b, &c, &d) || !(a & (1u << 5)))
     return "AMX input packing needs AVX512F, AVX512BW and AVX512_BF16";
 
-  // Linux grants permission to the thread group. Request XTILEDATA before
-  // entering the OpenMP team, even on systems where the CPU advertises AMX.
+  if (!__get_cpuid(1, &a, &b, &c, &d) || !(c & bit_OSXSAVE) ||
+      !tile_state_enabled())
+    return "XCR0 does not enable XTILECFG and XTILEDATA";
+
+  // Linux grants permission to the thread group. Request and verify it on
+  // each executing thread before that thread issues its first LDTILECFG.
   // Use the ABI constants so builds with pre-5.16 kernel headers work too.
   constexpr unsigned long get_perm = 0x1022, req_perm = 0x1023, tiledata = 18;
   unsigned long mask = 0;
@@ -51,7 +69,7 @@ inline std::string probe() {
 }
 
 static const std::string &unavailable_reason() {
-  static const std::string reason = probe();
+  static thread_local const std::string reason = probe();
   return reason;
 }
 
@@ -68,6 +86,21 @@ struct alignas(64) TileConfig {
   uint8_t rows[16] = {16, 16, 16, 16, 16, 16, 16, 16};
 };
 static_assert(sizeof(TileConfig) == 64);
+static_assert(offsetof(TileConfig, col_bytes) == 16 &&
+              offsetof(TileConfig, rows) == 48);
+inline constexpr TileConfig config{};
+
+// TDPBF16PS consumes 32 BF16s from an A row and 16 packed pairs
+// from each B column. The destination holds 16 FP32 accumulators per row.
+constexpr bool valid_dot(int dst, int a, int b) {
+  return dst != a && dst != b && a != b && config.rows[dst] == 16 &&
+         config.rows[a] == config.rows[dst] && config.col_bytes[a] == 64 &&
+         config.rows[b] == config.col_bytes[a] / 4 &&
+         config.col_bytes[b] == config.col_bytes[dst] &&
+         config.col_bytes[dst] == 64;
+}
+static_assert(valid_dot(0, 4, 5) && valid_dot(1, 4, 6) && valid_dot(2, 4, 5) &&
+              valid_dot(3, 4, 6));
 
 // Compute K @ Q.T. Pack Q once per request so the much larger, paged K
 // operand can be decoded in row order. Each uint32 holds two adjacent BF16s.
@@ -133,7 +166,6 @@ C4_TILE void worker(const PackedQuery &packed, const float *weights,
                     const Keys &keys, const Scales &scales, const Pages &pages,
                     int64_t length, int heads, const float *lut, float *scores,
                     int64_t begin, int64_t end) {
-  static constexpr TileConfig config{};
   _tile_loadconfig(&config);
   const int64_t tiles_per_page = keys.size(1);
   for (int64_t tile = begin; tile < end; ++tile) {
@@ -174,6 +206,7 @@ C4_TILE void worker(const PackedQuery &packed, const float *weights,
       _tile_zero(2);
       _tile_zero(3);
     }
+    // Accumulate all four K slices into the same destination tiles.
     for (int d = 0; d < 128; d += 32) {
       _tile_loadd(4, &block[0][d], 256);
       _tile_loadd(5, packed.pairs[0][d / 2], 64);
@@ -217,12 +250,25 @@ void run(const float *query, const float *weights, const Keys &keys,
   PackedQuery packed;
   pack_query(packed, query, heads, lut, FP4);
   const int64_t tiles = (length + 15) / 16;
+  std::string failure;
 #pragma omp parallel num_threads(workers) if (workers > 1)
   {
     const int rank = omp_get_thread_num(), team = omp_get_num_threads();
-    worker<FP4>(packed, weights, keys, scales, pages, length, heads, lut,
-                scores, tiles * rank / team, tiles * (rank + 1) / team);
+    const auto &reason = unavailable_reason();
+    if (reason.empty()) {
+      worker<FP4>(packed, weights, keys, scales, pages, length, heads, lut,
+                  scores, tiles * rank / team, tiles * (rank + 1) / team);
+    } else {
+      // Report after the implicit join. No extra barrier on the hot path.
+#pragma omp critical(c4_amx_failure)
+      {
+        if (failure.empty())
+          failure = "OpenMP worker " + std::to_string(rank) + ": " + reason;
+      }
+    }
   }
+  if (!failure.empty())
+    throw Unavailable(failure);
 }
 
 #undef C4_PACK

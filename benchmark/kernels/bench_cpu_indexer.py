@@ -31,6 +31,29 @@ def load_baseline(ref):
     )
 
 
+def check_amx(score, fp4, threads, length, lut):
+    """Exercise all four K slices and the partial tail before timing."""
+    # Small, exactly representable values give an exact FP32 reference.
+    # Vary both the keys and the head weights to catch a misplaced result.
+    q = (torch.arange(64 * 128).reshape(64, 128) % 7 - 2).float()
+    weights = (torch.arange(64) % 5 + 1).float()
+    codes = (torch.arange(64 * 128).reshape(64, 128) % 5).byte()
+    dense = codes.float() * 0.5
+    if fp4:
+        packed = codes[:, ::2] | (codes[:, 1::2] << 4)
+        keys = packed.view(1, 4, 16, 4, 16)
+        scales = torch.full((1, 4, 16, 4), 127, dtype=torch.uint8)
+    else:
+        keys = dense.to(torch.float8_e4m3fn).view(torch.uint8).view(1, 4, 16, 8, 16)
+        scales = torch.ones(1, 4, 16, 1)
+    pages = torch.zeros((length + 63) // 64, dtype=torch.int32)
+    expected = (dense @ q.T).relu() @ weights
+    actual = score(q, weights, keys, scales, pages, length, lut, threads)
+    torch.testing.assert_close(
+        actual, expected[torch.arange(length) % 64], rtol=0, atol=0
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     comparison = parser.add_mutually_exclusive_group(required=True)
@@ -76,6 +99,12 @@ def main():
     table = torch.randperm(num_pages, dtype=torch.int32).reshape(rows, -1)
     dtype = torch.float8_e4m3fn
     lut = _value_table(None if args.fp4 else dtype)
+    if args.amx:
+        try:
+            check_amx(score[1], args.fp4, args.threads, length, lut)
+        except (amx_kernel.AMXUnavailable, AssertionError) as exc:
+            parser.error(f"AMX preflight failed: {exc}")
+        print(f"AMX preflight passed: {length} exact scores", flush=True)
     q = torch.randn(layers, rows, heads, 128).to(dtype).float()
     if args.amx and args.fp4:
         q = lut[torch.randint(16, q.shape)]

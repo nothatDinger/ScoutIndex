@@ -18,7 +18,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsv4.cpu_indexer import (
     CPUDecodeIndexer,
     IndexPrediction,
-    _amx_enabled,
+    _amx_backend,
     _cpu_kernel,
     _CPUIndexQuery,
     _dequantize_query,
@@ -532,7 +532,7 @@ class TestC4CPUIndexer(unittest.TestCase):
                     self.assertTrue(result[-1].eq(-1).all())
 
     def test_amx_opt_in_and_safe_fallback(self):
-        self.addCleanup(_amx_enabled.cache_clear)
+        self.addCleanup(_amx_backend.cache_clear)
         table = torch.tensor([[0]], dtype=torch.int32)
         pool = SimpleNamespace(
             get_host_index_k_buffers=lambda _: (
@@ -547,7 +547,7 @@ class TestC4CPUIndexer(unittest.TestCase):
             (True, 64, RuntimeError("optional build failed"), False),
             (True, 64, "", True),
         ):
-            _amx_enabled.cache_clear()
+            _amx_backend.cache_clear()
             default = SimpleNamespace(
                 fp8_scores=Mock(return_value=torch.arange(18, dtype=torch.float32)),
             )
@@ -591,11 +591,63 @@ class TestC4CPUIndexer(unittest.TestCase):
                     accelerated.fp8_scores.call_count, 2 if selected else 0
                 )
                 self.assertEqual(default.fp8_scores.call_count, 0 if selected else 2)
-                self.assertEqual(loader.call_count, 2 + int(enabled and heads == 64))
+                self.assertEqual(
+                    loader.call_args_list.count(call(amx=True)),
+                    int(enabled and heads == 64),
+                )
                 self.assertEqual(
                     accelerated.amx_unavailable_reason.call_count,
                     int(enabled and heads == 64 and not isinstance(reason, Exception)),
                 )
+
+    def test_late_amx_worker_failure_replaces_partial_scores(self):
+        _amx_backend.cache_clear()
+        self.addCleanup(_amx_backend.cache_clear)
+        default = _cpu_kernel()
+        unavailable = _cpu_kernel(amx=True).AMXUnavailable
+
+        def partial_write(*args):
+            args[-1][:16].fill_(float("inf"))
+            raise unavailable("OpenMP worker 1 denied XTILEDATA")
+
+        accelerated = SimpleNamespace(
+            AMXUnavailable=unavailable,
+            amx_unavailable_reason=lambda: "",
+            fp8_scores=Mock(side_effect=partial_write),
+        )
+        keys = torch.ones(2, 64 * 128).to(FP8_DTYPE).view(torch.uint8)
+        scales = torch.arange(128, dtype=torch.float32).reshape(2, 64)
+        payload = torch.cat((keys, scales.view(torch.uint8)), dim=1)
+        with patch(
+            "sglang.srt.layers.attention.dsv4.cpu_indexer._cpu_kernel",
+            side_effect=lambda *, amx=False: accelerated if amx else default,
+        ):
+            for _ in range(2):
+                pending = _CPUIndexQuery(
+                    torch.ones(1, 64, 128).to(FP8_DTYPE),
+                    torch.ones(1, 64),
+                    (payload, None),
+                    [80],
+                    (1, 2),
+                    use_amx=True,
+                )
+                data = dict(score_ms=0, select_ms=0, k_wait_ms=0)
+                pending.timing = SimpleNamespace(data=data)
+                writer = Mock()
+                writer.query.return_value = False
+                result = pending.topk(
+                    torch.tensor([[0, 1]], dtype=torch.int32),
+                    page_size=64,
+                    fp8_dtype=FP8_DTYPE,
+                    preshuffle=False,
+                    weight_scale=1,
+                    stable_lengths=[64],
+                    writes_done=writer,
+                )
+                self.assertEqual(set(result[0].tolist()), {78, 79})
+                self.assertFalse(data["amx"])
+                writer.synchronize.assert_called_once()
+            accelerated.fp8_scores.assert_called_once()
 
     def test_native_amx_refuses_silent_fallback(self):
         kernel = _cpu_kernel(amx=True)
@@ -608,15 +660,16 @@ class TestC4CPUIndexer(unittest.TestCase):
             16,
             _value_table(FP8_DTYPE),
         )
-        with self.assertRaisesRegex(RuntimeError, "32 or 64 heads"):
+        with self.assertRaisesRegex(RuntimeError, "32 or 64 heads") as ctx:
             kernel.fp8_scores(q[:7], args[0][:7], *args[1:])
+        self.assertNotIsInstance(ctx.exception, kernel.AMXUnavailable)
         if kernel.amx_unavailable_reason():
-            with self.assertRaisesRegex(RuntimeError, "AMX unavailable"):
+            with self.assertRaisesRegex(kernel.AMXUnavailable, "AMX unavailable"):
                 kernel.fp8_scores(q, *args)
         self.assertTrue(_cpu_kernel().fp8_scores(q, *args).eq(0).all())
 
     def test_amx_request_returns_logical_topk_with_or_without_hardware(self):
-        self.addCleanup(_amx_enabled.cache_clear)
+        self.addCleanup(_amx_backend.cache_clear)
         # The first physical page appears last and has the largest scales.
         # Only its first 21 keys are valid. The second request skips scoring.
         scales = torch.arange(1, 129, dtype=torch.float32).reshape(2, 64).flip(0)

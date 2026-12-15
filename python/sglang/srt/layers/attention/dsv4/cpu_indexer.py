@@ -31,6 +31,8 @@ from sglang.srt.utils.nvtx_utils import (
 )
 
 if TYPE_CHECKING:
+    from types import ModuleType
+
     from sglang.srt.layers.attention.dsa.glm_index_offload import GLMIndexKeyCache
     from sglang.srt.layers.attention.dsv4.indexer import IndexerQuery
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
@@ -493,20 +495,28 @@ def _cpu_kernel(*, amx: bool = False):
     )
 
 
+@dataclass
+class _AMXBackend:
+    # A worker first joining a later OpenMP team may fail its own probe.
+    # Keep that failure sticky for subsequent layers with this head count.
+    kernel: ModuleType | None = None
+
+
 @cache
-def _amx_enabled(heads: int) -> bool:
+def _amx_backend(heads: int) -> _AMXBackend:
     if heads not in (32, 64):
         reason = f"unsupported head count {heads}"
     else:
         try:
-            reason = _cpu_kernel(amx=True).amx_unavailable_reason()
+            kernel = _cpu_kernel(amx=True)
+            reason = kernel.amx_unavailable_reason()
         except (ImportError, OSError, RuntimeError) as exc:
             reason = f"optional AMX extension failed to load: {exc}"
     if reason:
         logger.warning("C4 AMX unavailable (%s), using the original CPU scorer", reason)
-        return False
+        return _AMXBackend()
     logger.info("C4 CPU indexer selected AMX-BF16 scoring for %d heads", heads)
-    return True
+    return _AMXBackend(kernel)
 
 
 @cache
@@ -674,26 +684,40 @@ class _CPUIndexQuery:
                 payload, split_scales, page_size, fp4, preshuffle
             )
             values = _value_table(None if fp4 else fp8_dtype)
-            amx = self.use_amx and _amx_enabled(query.size(1))
-            kernel = _cpu_kernel(amx=True) if amx else _cpu_kernel()
+            backend = _amx_backend(query.size(1)) if self.use_amx else None
+            amx = backend.kernel if backend is not None else None
+            kernel = amx or _cpu_kernel()
             score = kernel.fp4_scores if fp4 else kernel.fp8_scores
             if timing is not None:
-                timing.data["amx"] = amx
+                timing.data["amx"] = amx is not None
 
         detailed = detailed_annotations_enabled()
 
         def score_range(row, start, end, out=None):
+            nonlocal score
             # A partial range always starts on a page boundary.
             pages = page_table[row, start // page_size :]
             q_row, w_row = query[row], weights[row]
             length = end - start
             name = f"c4_index.score slots={length}" if detailed else "c4_index.score"
+            args = (q_row, w_row, keys, scales, pages, length, values, num_threads, out)
             with forward_nvtx_range(name):
                 if timing is not None:
                     started = perf_counter_ns()
-                logits = score(
-                    q_row, w_row, keys, scales, pages, length, values, num_threads, out
-                )
+                try:
+                    logits = score(*args)
+                except RuntimeError as exc:
+                    if amx is None or not isinstance(exc, amx.AMXUnavailable):
+                        raise
+                    # Some workers may have written their tiles. Overwrite the
+                    # entire requested range before exposing any scores to TopK.
+                    backend.kernel = None
+                    logger.warning("%s, switching to the original CPU scorer", exc)
+                    fallback = _cpu_kernel()
+                    score = fallback.fp4_scores if fp4 else fallback.fp8_scores
+                    if timing is not None:
+                        timing.data["amx"] = False
+                    logits = score(*args)
                 if timing is not None:
                     timing.data["score_ms"] += (perf_counter_ns() - started) * 1e-6
                 return logits

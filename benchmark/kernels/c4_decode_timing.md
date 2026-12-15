@@ -56,12 +56,18 @@ This optional DeepSeek V4 CPU decode path supports 32 or 64 index heads of dimen
 
 Use a Linux x86-64 host with AMX-TILE, AMX-BF16, AVX512F, AVX512BW, AVX512_BF16 and Linux XTILEDATA permission. Use GCC 12+ or Clang 16+ with OpenMP and an AMX-capable assembler. A virtual machine must expose the CPU features to the guest.
 
+Linux grants [dynamic XSTATE permission per process](https://github.com/torvalds/linux/blob/v6.8/Documentation/arch/x86/xstate.rst#L72-L81). As an extra check, each OpenMP worker verifies XCR0 bits 17 and 18, requests XTILEDATA with `ARCH_REQ_XCOMP_PERM` and verifies the grant before its first tile instruction. The worker caches the result for its lifetime. If a new worker fails the probe, the server recomputes the affected range with the original scorer and disables AMX for that head count in this process.
+
+Each worker loads a 64-byte tile configuration and releases it after scoring. Every active tile has 16 rows of 64 bytes. Each `_tile_dpbf16ps(dst, a, b)` multiplies 16 keys by 16 heads over 32 BF16 elements. The packed query has 16 rows, one per BF16 pair. Four consecutive products accumulate all 128 dimensions before ReLU. In AT&T disassembly the destination appears last, as in `tdpbf16ps %tmm5,%tmm4,%tmm0`.
+
 First run a paired microbenchmark in the server environment. This builds both native extensions before timing starts and warms the build cache for workers using the same cache directory. Each pair scores the same 8 rows of 8,653 keys per row, rotating through 21 layers. The benchmark includes query packing and key decoding. It times only the scoring calls and checks the selected sets outside the timed section. It stops with the reason if AMX is unavailable.
 
 ```bash
 python benchmark/kernels/bench_cpu_indexer.py --amx --threads 11 --rounds 64
 python benchmark/kernels/bench_cpu_indexer.py --amx --threads 11 --rounds 64 --fp4
 ```
+
+Look for `AMX preflight passed: 8653 exact scores` before interpreting timings. The preflight uses the requested thread budget, a partial final tile and a dense reference with exactly representable inputs. A failed worker probe or any incorrect score stops the benchmark. If the multi-threaded check fails, repeat with `--threads 1` to isolate worker initialization.
 
 For the server comparison, keep the CPU offload and fused settings above in both runs. Restart the server for each setting, with a fresh directory for each run.
 

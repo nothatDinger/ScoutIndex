@@ -186,7 +186,8 @@ at::Tensor paged_scores(const at::Tensor &query, const at::Tensor &weights,
   // The server resolves unsupported hosts and shapes before dispatch.
   TORCH_CHECK(heads == 32 || heads == 64, "C4 AMX needs 32 or 64 heads");
   const auto &reason = c4_amx::unavailable_reason();
-  TORCH_CHECK(reason.empty(), "C4 AMX unavailable: ", reason);
+  if (!reason.empty())
+    throw c4_amx::Unavailable(reason);
 #ifdef SGLANG_INDEXER_AMX
   if (length)
     c4_amx::run<FP4>(q, w, k, s, table, length, heads, lut, workers, scores);
@@ -223,6 +224,8 @@ at::Tensor paged_scores(const at::Tensor &query, const at::Tensor &weights,
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   using namespace pybind11::literals;
 #ifdef SGLANG_BUILD_C4_AMX
+  pybind11::register_local_exception<c4_amx::Unavailable>(m, "AMXUnavailable",
+                                                          PyExc_RuntimeError);
   m.def("amx_unavailable_reason", &c4_amx::unavailable_reason);
 #endif
   auto bind = [&](const char *name, auto fn) {
