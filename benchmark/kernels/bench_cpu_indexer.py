@@ -1,4 +1,4 @@
-"""Compare paged C4 scoring to a git revision or the opt-in AMX-BF16 kernel."""
+"""Compare C4 scorers or benchmark the full CPU scoring and Top-K path."""
 
 import argparse
 import hashlib
@@ -21,6 +21,17 @@ def load_baseline(ref):
     code = subprocess.check_output(
         ["git", "-C", repo, "cat-file", "blob", f"{ref}:{source}"]
     )
+    # load_inline builds in a temporary directory. Resolve the selector from
+    # the same revision as the scorer, including when benchmarking HEAD.
+    include = b'#include "cpu_indexer_topk.h"'
+    if include in code:
+        header = source.replace(".cpp", "_topk.h")
+        code = code.replace(
+            include,
+            subprocess.check_output(
+                ["git", "-C", repo, "cat-file", "blob", f"{ref}:{header}"]
+            ),
+        )
     return load_inline(
         "index_baseline_" + hashlib.sha256(code).hexdigest()[:16],
         cpp_sources=code.decode(),
@@ -54,16 +65,111 @@ def check_amx(score, fp4, threads, length, lut):
     )
 
 
+def bench_p0(args, kernel, q, weights, cache, table, lut, length):
+    """Pair all four modes on the same rows with a fixed scoring backend."""
+    rows, k = table.size(0), 512
+    active = [(r, length) for r in range(rows)]
+    score = kernel.fp4_scores if args.fp4 else kernel.fp8_scores
+    batch = kernel.fp4_batch_topk if args.fp4 else kernel.fp8_batch_topk
+    modes = ("original", "avx512_topk", "batch", "batch+avx512_topk")
+    results = [torch.empty(rows, k, dtype=torch.int32) for _ in modes]
+    times = [[] for _ in modes]
+    hits = [0] * len(modes)
+    tie_changes = [0] * len(modes)
+    rng = random.Random(5327)
+    warmup = 4
+    for step in range(warmup + args.rounds):
+        layer = step % len(cache)
+        keys, scales = cache[layer]
+        query, w = q[layer], weights[layer]
+        order = list(range(len(modes)))
+        rng.shuffle(order)
+        for mode in order:
+            out = results[mode]
+            simd = mode in (1, 3)
+            used = 0
+            start = perf_counter_ns()
+            if mode >= 2:
+                used, _ = batch(
+                    query, w, keys, scales, table, active, lut, args.threads, out, simd
+                )
+            else:
+                for r in range(rows):
+                    logits = score(
+                        query[r],
+                        w[r],
+                        keys,
+                        scales,
+                        table[r],
+                        length,
+                        lut,
+                        args.threads,
+                    )
+                    if simd:
+                        used += kernel.select_topk(logits, out[r])
+                    else:
+                        out[r].copy_(logits.topk(k, sorted=False).indices)
+            elapsed = (perf_counter_ns() - start) / 1e6
+            if step >= warmup:
+                times[mode].append(elapsed)
+                hits[mode] += used
+        reference = results[0].sort(dim=1).values
+        for mode in range(1, len(modes)):
+            actual = results[mode].sort(dim=1).values
+            # Only recompute mismatches, outside the timed region. Ties
+            # may change membership but must preserve the score multiset.
+            for r in (actual != reference).any(dim=1).nonzero().flatten().tolist():
+                ids = actual[r].long()
+                if ids[0] < 0 or ids[-1] >= length or (ids[1:] == ids[:-1]).any():
+                    raise AssertionError(f"{modes[mode]} returned invalid indices")
+                logits = score(
+                    query[r], w[r], keys, scales, table[r], length, lut, args.threads
+                )
+                torch.testing.assert_close(
+                    logits[ids].sort().values,
+                    logits[reference[r].long()].sort().values,
+                    rtol=0,
+                    atol=0,
+                    equal_nan=True,
+                    msg=f"{modes[mode]} Top-K mismatch on layer {layer}, row {r}",
+                )
+                tie_changes[mode] += 1
+
+    print(
+        f"{'FP4' if args.fp4 else 'FP8'} | {'AMX-BF16' if args.amx else 'FP32'} | "
+        f"{args.threads} threads | {args.rounds} paired rounds | {rows} x {length} -> {k}"
+    )
+    print("CPU score + select       p50 ms   p95 ms   paired speedup   AVX-512 rows")
+    for mode, samples in enumerate(times):
+        speedup = median(a / b for a, b in zip(times[0], samples, strict=True))
+        p95 = sorted(samples)[(len(samples) * 95 - 1) // 100]
+        print(
+            f"{modes[mode]:22} {median(samples):8.3f} {p95:8.3f}"
+            f" {speedup:14.3f}x   {hits[mode]}/{rows * args.rounds}"
+        )
+    print(
+        f"Verified {(warmup + args.rounds) * rows} Top-{k} rows per mode including warmup"
+    )
+    print(
+        "Rows with different tied indices", dict(zip(modes, tie_changes, strict=True))
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    comparison = parser.add_mutually_exclusive_group(required=True)
+    comparison = parser.add_mutually_exclusive_group()
     comparison.add_argument(
         "--baseline-ref", help="Git revision of the reference kernel"
     )
     comparison.add_argument(
         "--amx",
         action="store_true",
-        help="Compare AVX-512 to AMX-BF16 in this checkout",
+        help="Compare AVX-512 to AMX-BF16 or use AMX as the fixed --p0 scorer",
+    )
+    parser.add_argument(
+        "--p0",
+        action="store_true",
+        help="Compare row/batch scoring with PyTorch and exact AVX-512 Top-K",
     )
     parser.add_argument(
         "--threads", type=int, required=True, help="OpenMP threads in each kernel"
@@ -73,6 +179,10 @@ def main():
         "--fp4", action="store_true", help="Use packed FP4 keys (default FP8)"
     )
     args = parser.parse_args()
+    if not (args.p0 or args.amx or args.baseline_ref):
+        parser.error("choose --baseline-ref, --amx or --p0")
+    if args.p0 and args.baseline_ref:
+        parser.error("--p0 uses the scorer in this checkout")
     if args.rounds < 1 or args.threads < 1:
         parser.error("rounds and threads must be positive")
 
@@ -90,8 +200,10 @@ def main():
         if reason:
             parser.error(f"AMX benchmark unavailable: {reason}")
         score = (native, getattr(amx_kernel, name))
-    else:
+    elif not args.p0:
         score = (getattr(load_baseline(args.baseline_ref), name), native)
+    if args.p0 and not current.avx512_topk_available():
+        parser.error("--p0 requires AVX-512F and POPCNT")
 
     # A single rank's share of a batch of 32 at TP4, with 69,224 compressed slots.
     rows, length, page, layers, heads = 8, 8653, 64, 21, 64
@@ -106,7 +218,7 @@ def main():
             parser.error(f"AMX preflight failed: {exc}")
         print(f"AMX preflight passed: {length} exact scores", flush=True)
     q = torch.randn(layers, rows, heads, 128).to(dtype).float()
-    if args.amx and args.fp4:
+    if (args.amx or args.p0) and args.fp4:
         q = lut[torch.randint(16, q.shape)]
     weights = torch.randn(layers, rows, heads)
     cache = []
@@ -121,6 +233,18 @@ def main():
             index_key_views(
                 torch.cat((payload, scales), dim=1), None, page, args.fp4, False
             )
+        )
+
+    if args.p0:
+        return bench_p0(
+            args,
+            amx_kernel if args.amx else current,
+            q,
+            weights,
+            cache,
+            table,
+            lut,
+            length,
         )
 
     # Rotate layer working sets and balance which implementation reads them first.

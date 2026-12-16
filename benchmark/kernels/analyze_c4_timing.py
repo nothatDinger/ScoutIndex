@@ -125,6 +125,13 @@ def summarize(directory, bs, tp, skip):
             if lay["rows"]
         ]
         if scored:
+            if all("batch_rows" in s for s in scored):
+                rows = sum(s["rows"] for s in scored)
+                print(
+                    f"AVX-512 TopK on {sum(s['avx512_topk_rows'] for s in scored)}/{rows} scored rows, "
+                    f"batched {sum(s['batch_rows'] for s in scored)}/{rows} rows "
+                    f"in {sum(s['batch_calls'] for s in scored)} native calls"
+                )
             if all("amx" in s for s in scored):
                 print(
                     f"AMX-BF16 selected on {sum(s['amx'] for s in scored)}/{len(scored)} scored layers across ranks"
@@ -139,11 +146,18 @@ def summarize(directory, bs, tp, skip):
         print_stats(name, [s[name] for s in steps])
     if first.get("layers"):
         print("\nPer-rank p50 of step totals (ms)")
-        print("rank       gap       cpu     score    q_wait    k_wait")
+        print("rank       gap       cpu     score    select    q_wait    k_wait")
         for records in zip(*groups, strict=True):
             row = [
                 median(sum(layer[k] for layer in r["layers"]) for r in records)
-                for k in ("gap_ms", "cpu_ms", "score_ms", "q_wait_ms", "k_wait_ms")
+                for k in (
+                    "gap_ms",
+                    "cpu_ms",
+                    "score_ms",
+                    "select_ms",
+                    "q_wait_ms",
+                    "k_wait_ms",
+                )
             ]
             print(f"{records[0]['rank']:4}" + "".join(f"{v:10.3f}" for v in row))
         skew = []

@@ -189,10 +189,14 @@ class CPUDecodeIndexer:
         num_local_tokens: int = 0,
         default_ahead_scoring: str = "target_main",
         use_amx: bool = False,
+        use_avx512_topk: bool = False,
+        use_batch: bool = False,
     ):
         self.num_init_tokens = num_init_tokens
         self.num_local_tokens = num_local_tokens
         self.use_amx = use_amx
+        self.use_avx512_topk = use_avx512_topk
+        self.use_batch = use_batch
         self.page_size = page_size
         self.ahead_scoring = envs.SGLANG_DEBUG_INDEX_AHEAD_SCORING.get()
         if self.ahead_scoring == "auto":
@@ -301,6 +305,8 @@ class CPUDecodeIndexer:
             layer_id=prediction.layer_id if prediction is not None else layer_id,
             sample=self._sample,
             use_amx=self.use_amx,
+            use_avx512_topk=self.use_avx512_topk,
+            use_batch=self.use_batch,
         )
         if prediction is None:
             self.row_slice, self.pending = rows, pending
@@ -571,9 +577,13 @@ class _CPUIndexQuery:
         layer_id: int | None = None,
         sample=None,
         use_amx: bool = False,
+        use_avx512_topk: bool = False,
+        use_batch: bool = False,
     ):
         self.layer_id = layer_id
         self.use_amx = use_amx
+        self.use_avx512_topk = use_avx512_topk
+        self.use_batch = use_batch
         self.host_buffers = host_buffers
         self.out_shape = out_shape
         self.pin_memory = weights.device.type != "cpu"
@@ -690,11 +700,24 @@ class _CPUIndexQuery:
             score = kernel.fp4_scores if fp4 else kernel.fp8_scores
             if timing is not None:
                 timing.data["amx"] = amx is not None
+                timing.data.update(avx512_topk_rows=0, batch_rows=0, batch_calls=0)
 
         detailed = detailed_annotations_enabled()
 
+        def fallback_amx(exc):
+            nonlocal kernel, score
+            if amx is None or not isinstance(exc, amx.AMXUnavailable):
+                raise exc
+            # Overwrite the entire affected range or batch before publishing
+            # anything. Some workers may already have written their tiles.
+            backend.kernel = None
+            logger.warning("%s, switching to the original CPU scorer", exc)
+            kernel = _cpu_kernel()
+            score = kernel.fp4_scores if fp4 else kernel.fp8_scores
+            if timing is not None:
+                timing.data["amx"] = False
+
         def score_range(row, start, end, out=None):
-            nonlocal score
             # A partial range always starts on a page boundary.
             pages = page_table[row, start // page_size :]
             q_row, w_row = query[row], weights[row]
@@ -707,16 +730,7 @@ class _CPUIndexQuery:
                 try:
                     logits = score(*args)
                 except RuntimeError as exc:
-                    if amx is None or not isinstance(exc, amx.AMXUnavailable):
-                        raise
-                    # Some workers may have written their tiles. Overwrite the
-                    # entire requested range before exposing any scores to TopK.
-                    backend.kernel = None
-                    logger.warning("%s, switching to the original CPU scorer", exc)
-                    fallback = _cpu_kernel()
-                    score = fallback.fp4_scores if fp4 else fallback.fp8_scores
-                    if timing is not None:
-                        timing.data["amx"] = False
+                    fallback_amx(exc)
                     logits = score(*args)
                 if timing is not None:
                     timing.data["score_ms"] += (perf_counter_ns() - started) * 1e-6
@@ -730,18 +744,69 @@ class _CPUIndexQuery:
             with forward_nvtx_range("c4_index.select"):
                 if timing is not None:
                     started = perf_counter_ns()
-                result[row].copy_(logits.topk(topk, sorted=False).indices)
+                if self.use_avx512_topk:
+                    used = kernel.select_topk(logits, result[row])
+                    if timing is not None:
+                        timing.data["avx512_topk_rows"] += int(used)
+                else:
+                    result[row].copy_(logits.topk(topk, sorted=False).indices)
                 if timing is not None:
                     timing.data["select_ms"] += (perf_counter_ns() - started) * 1e-6
+
+        def score_batch(rows):
+            args = (
+                query,
+                weights,
+                keys,
+                scales,
+                page_table,
+                rows,
+                values,
+                num_threads,
+                result,
+                self.use_avx512_topk,
+                timing is not None,
+            )
+            name = "fp4_batch_topk" if fp4 else "fp8_batch_topk"
+            with forward_nvtx_range("c4_index.batch_topk"):
+                if timing is not None:
+                    started = perf_counter_ns()
+                try:
+                    selected, select_ns = getattr(kernel, name)(*args)
+                except RuntimeError as exc:
+                    fallback_amx(exc)
+                    selected, select_ns = getattr(kernel, name)(*args)
+                if timing is not None:
+                    timing.data["score_ms"] += (
+                        perf_counter_ns() - started - select_ns
+                    ) * 1e-6
+                    timing.data["select_ms"] += select_ns * 1e-6
+                    timing.data["batch_calls"] += 1
+                    timing.data["batch_rows"] += len(rows)
+                    timing.data["avx512_topk_rows"] += selected
 
         # Preserve logical order for the single final TopK, including score ties.
         # Only keep partial logits for rows encountered while the writer is busy.
         deferred = []
         writes_ready = False
-        for row, length in self.rows:
+        rows = self.rows
+        batch = self.use_batch and not (num_init_tokens or num_local_tokens)
+        if batch and len(rows) > 1:
+            # A ready row must never force us to wait for an unrelated writer.
+            stable = [(r, n) for r, n in rows if stable_lengths[r] == n]
+            if len(stable) == len(rows) or self._writes_ready():
+                score_batch(rows)
+                rows = []
+            elif len(stable) > 1:
+                score_batch(stable)
+                rows = [(r, n) for r, n in rows if stable_lengths[r] < n]
+        for i, (row, length) in enumerate(rows):
             prefix = stable_lengths[row]
             if prefix < length and not writes_ready:
                 writes_ready = self._writes_ready()
+                if writes_ready and batch and len(rows) - i > 1:
+                    score_batch(rows[i:])
+                    break
             if prefix == length or writes_ready:
                 select(row, score_range(row, 0, length))
             else:
@@ -803,10 +868,19 @@ def cpu_index_topk(
     weight_scale: float,
     num_threads: int = 1,
     use_amx: bool = False,
+    use_avx512_topk: bool = False,
+    use_batch: bool = False,
 ) -> torch.Tensor:
     """Return compressed token positions per request, padded with -1."""
     return _CPUIndexQuery(
-        q, weights, host_buffers, lengths, out_shape, use_amx=use_amx
+        q,
+        weights,
+        host_buffers,
+        lengths,
+        out_shape,
+        use_amx=use_amx,
+        use_avx512_topk=use_avx512_topk,
+        use_batch=use_batch,
     ).topk(
         page_table,
         page_size=page_size,

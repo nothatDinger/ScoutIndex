@@ -770,6 +770,225 @@ class TestC4CPUIndexer(unittest.TestCase):
                             )
                             self.assertTrue(storage[[0, -1]].isneginf().all())
 
+    def test_avx512_topk_exact_values_and_first_ties(self):
+        kernel = _cpu_kernel()
+        available = kernel.avx512_topk_available()
+        torch.manual_seed(807)
+        for n, k in ((1, 1), (15, 3), (16, 16), (17, 9), (97, 33), (8653, 512)):
+            tied = torch.zeros(n)
+            tied[-1] = 10  # An early tie must never displace a later winner.
+            special = torch.randint(-3, 4, (n,)).float()
+            special[::7] = float("nan")
+            special[1::5] = torch.inf
+            special[2::11] = -torch.inf
+            for scores in (
+                torch.randn(n),
+                tied,
+                special,
+                torch.full((n,), torch.nan),
+                torch.arange(n).float(),
+                torch.full((n,), -torch.inf),
+            ):
+                with self.subTest(n=n, k=k):
+                    storage = torch.full((k + 2,), -1, dtype=torch.int32)
+                    used = kernel.select_topk(scores, storage[1:-1])
+                    self.assertEqual(used, available)
+                    if used:
+                        # A stable descending sort ranks NaNs first and
+                        # breaks cutoff ties by original logical position.
+                        expected = scores.argsort(descending=True, stable=True)[:k]
+                        expected = expected.sort().values
+                    else:
+                        expected = scores.topk(k, sorted=False).indices
+                    self.assertEqual(storage[1:-1].tolist(), expected.tolist())
+                    self.assertEqual(storage[[0, -1]].tolist(), [-1, -1])
+
+    def test_batch_topk_ragged_paged_inputs(self):
+        torch.manual_seed(2533)
+        kernels = [_cpu_kernel()]
+        amx = _cpu_kernel(amx=True)
+        if not amx.amx_unavailable_reason():
+            kernels.append(amx)
+        rows = [(0, 865), (2, 513), (3, 641)]
+        table = torch.randint(0, 17, (5, 30), dtype=torch.int32)[:, ::2]
+        for r, n in rows:
+            table[r, (n + 63) // 64 :] = -1
+        table[1].fill_(-1)
+        table[4].fill_(-1)
+        for kernel in kernels:
+            for fp4 in (False, True):
+                heads = 32 if fp4 else 64
+                q = torch.randint(-3, 4, (5, heads, 128)).float()
+                q[2].zero_()
+                w = torch.randn(5, heads)
+                if fp4:
+                    keys = torch.randint(
+                        256, (17, 4, 4, 16, 16), dtype=torch.uint8
+                    ).permute(0, 2, 3, 1, 4)
+                    sf = torch.randint(
+                        124, 130, (17, 4, 16, 4), dtype=torch.uint8
+                    ).permute(0, 3, 2, 1)
+                    score, batch = kernel.fp4_scores, kernel.fp4_batch_topk
+                else:
+                    keys = (
+                        torch.randn(17, 4, 8, 16, 16)
+                        .to(FP8_DTYPE)
+                        .view(torch.uint8)
+                        .transpose(2, 3)
+                    )
+                    sf = torch.rand(17, 4, 16, 1)
+                    score, batch = kernel.fp8_scores, kernel.fp8_batch_topk
+                lut = _value_table(None if fp4 else FP8_DTYPE)
+                for simd in (False, True):
+                    expected = torch.full((5, 512), -77, dtype=torch.int32)
+                    for r, n in rows:
+                        logits = score(q[r], w[r], keys, sf, table[r], n, lut)
+                        if simd and kernel.avx512_topk_available():
+                            ids = (
+                                logits.argsort(descending=True, stable=True)[:512]
+                                .sort()
+                                .values
+                            )
+                        else:
+                            ids = logits.topk(512, sorted=False).indices
+                        expected[r].copy_(ids)
+                    for threads in (1, 4):
+                        with self.subTest(fp4=fp4, simd=simd, threads=threads):
+                            out = torch.full_like(expected, -77)
+                            hits, ns = batch(
+                                q,
+                                w,
+                                keys,
+                                sf,
+                                table,
+                                rows,
+                                lut,
+                                threads,
+                                out,
+                                simd,
+                                True,
+                            )
+                            self.assertEqual(
+                                hits,
+                                len(rows)
+                                if simd and kernel.avx512_topk_available()
+                                else 0,
+                            )
+                            self.assertGreaterEqual(ns, 0)
+                            torch.testing.assert_close(out, expected)
+                for invalid in (
+                    [(1, 513)],
+                    [(3, 641), (3, 641)],
+                    [(0, 512)],
+                    [(5, 513)],
+                ):
+                    with self.assertRaises(RuntimeError):
+                        batch(q, w, keys, sf, table, invalid, lut, 4, out, True)
+
+    def test_batch_and_deferred_rows_observe_writer(self):
+        table = torch.tensor([[0, 1], [2, -1], [3, -1], [4, -1]], dtype=torch.int32)
+        lengths = [70, 64, 33, 2]
+        payload = torch.zeros(5, 64 * 132, dtype=torch.uint8)
+        payload[:, : 64 * 128].view(FP8_DTYPE).fill_(1)
+        scales = payload[:, 64 * 128 :].view(torch.float32)
+        scales.copy_(torch.arange(64).float())
+        scales[1].zero_()
+        q = torch.ones(4, 64, 128).to(FP8_DTYPE)
+        weights = torch.ones(4, 64)
+        pending = _CPUIndexQuery(
+            q,
+            weights,
+            (payload, None),
+            lengths,
+            (5, 3),
+            use_batch=True,
+            use_avx512_topk=True,
+        )
+        data = dict(score_ms=0, select_ms=0, k_wait_ms=0)
+        pending.timing = SimpleNamespace(data=data)
+        writer = Mock()
+        writer.query.return_value = False
+        writer.synchronize.side_effect = lambda: scales[1, 4].fill_(999)
+        out = pending.topk(
+            table,
+            page_size=64,
+            fp8_dtype=FP8_DTYPE,
+            preshuffle=False,
+            weight_scale=1,
+            stable_lengths=[64, 64, 33, 2],
+            writes_done=writer,
+            num_threads=2,
+        )
+        writer.synchronize.assert_called_once()
+        self.assertEqual(data["batch_rows"], 2)
+        self.assertEqual(data["batch_calls"], 1)
+        self.assertEqual(data["deferred"], 1)
+        self.assertEqual(
+            data["avx512_topk_rows"], 3 if _cpu_kernel().avx512_topk_available() else 0
+        )
+        self.assertEqual(
+            out[:3].sort(dim=1).values.tolist(),
+            [[62, 63, 68], [61, 62, 63], [30, 31, 32]],
+        )
+        self.assertEqual(out[3:].tolist(), [[0, 1, -1], [-1, -1, -1]])
+
+    def test_batch_amx_failure_retries_all_rows(self):
+        _amx_backend.cache_clear()
+        self.addCleanup(_amx_backend.cache_clear)
+        original = _cpu_kernel()
+        unavailable = _cpu_kernel(amx=True).AMXUnavailable
+
+        def fail(*args):
+            args[8].fill_(99)
+            raise unavailable("worker denied")
+
+        accelerated = SimpleNamespace(
+            AMXUnavailable=unavailable,
+            amx_unavailable_reason=lambda: "",
+            fp8_scores=Mock(),
+            fp8_batch_topk=Mock(side_effect=fail),
+        )
+        payload = torch.zeros(2, 64 * 132, dtype=torch.uint8)
+        payload[:, : 64 * 128].view(FP8_DTYPE).fill_(1)
+        payload[:, 64 * 128 :].view(torch.float32).copy_(torch.arange(64).float())
+        with (
+            envs.SGLANG_DSV4_CPU_INDEXER_BATCH.override(True),
+            envs.SGLANG_DSV4_CPU_INDEXER_AVX512_TOPK.override(True),
+            envs.SGLANG_DSV4_CPU_INDEXER_AMX.override(True),
+            patch(
+                "sglang.srt.layers.attention.dsv4.cpu_indexer._cpu_kernel",
+                side_effect=lambda *, amx=False: accelerated if amx else original,
+            ),
+        ):
+            idx = PagedIndexerMetadata(
+                256,
+                64,
+                torch.tensor([[0], [1]], dtype=torch.int32),
+                torch.tensor([37, 64]),
+                True,
+                cpu_decode=True,
+            ).cpu_indexer
+            self.assertTrue(idx.use_batch and idx.use_avx512_topk)
+            self.assertFalse(CPUDecodeIndexer(64).use_batch)
+            for _ in range(2):
+                result = torch.empty(2, 2, dtype=torch.int32)
+                idx.stage_query(
+                    torch.ones(2, 64, 128).to(FP8_DTYPE),
+                    torch.ones(2, 64),
+                    SimpleNamespace(get_host_index_k_buffers=lambda _: (payload, None)),
+                    0,
+                    2,
+                    result.shape,
+                )
+                idx.write_topk(
+                    result, fp8_dtype=FP8_DTYPE, preshuffle=False, weight_scale=1
+                )
+                self.assertEqual(
+                    result.sort(dim=1).values.tolist(), [[35, 36], [62, 63]]
+                )
+        accelerated.fp8_batch_topk.assert_called_once()
+        accelerated.fp8_scores.assert_not_called()
+
     def test_tiled_scores_match_single_keys_bit_for_bit(self):
         torch.manual_seed(109)
         q = torch.randn(64, 128)

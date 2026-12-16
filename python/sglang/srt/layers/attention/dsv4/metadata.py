@@ -261,6 +261,8 @@ class PagedIndexerMetadata:
             self.cpu_indexer = CPUDecodeIndexer(
                 self.compressed_page_size,
                 use_amx=envs.SGLANG_DSV4_CPU_INDEXER_AMX.get(),
+                use_avx512_topk=envs.SGLANG_DSV4_CPU_INDEXER_AVX512_TOPK.get(),
+                use_batch=envs.SGLANG_DSV4_CPU_INDEXER_BATCH.get(),
             )
             self.cpu_indexer.prepare(
                 self.page_table, self.compressed_seq_lens, cpu_write_locs

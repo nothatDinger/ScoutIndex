@@ -243,6 +243,21 @@ C4_TILE void worker(const PackedQuery &packed, const float *weights,
   _tile_release();
 }
 
+// The caller reports failures after the team joins. A failed worker never
+// runs a tile instruction, including when it joins an existing OpenMP pool.
+inline bool check_worker(std::string &failure) {
+  const auto &reason = unavailable_reason();
+  if (reason.empty())
+    return true;
+#pragma omp critical(c4_amx_failure)
+  {
+    if (failure.empty())
+      failure = "OpenMP worker " + std::to_string(omp_get_thread_num()) + ": " +
+                reason;
+  }
+  return false;
+}
+
 template <bool FP4, class Keys, class Scales, class Pages>
 void run(const float *query, const float *weights, const Keys &keys,
          const Scales &scales, const Pages &pages, int64_t length, int heads,
@@ -254,17 +269,9 @@ void run(const float *query, const float *weights, const Keys &keys,
 #pragma omp parallel num_threads(workers) if (workers > 1)
   {
     const int rank = omp_get_thread_num(), team = omp_get_num_threads();
-    const auto &reason = unavailable_reason();
-    if (reason.empty()) {
+    if (check_worker(failure)) {
       worker<FP4>(packed, weights, keys, scales, pages, length, heads, lut,
                   scores, tiles * rank / team, tiles * (rank + 1) / team);
-    } else {
-      // Report after the implicit join. No extra barrier on the hot path.
-#pragma omp critical(c4_amx_failure)
-      {
-        if (failure.empty())
-          failure = "OpenMP worker " + std::to_string(rank) + ": " + reason;
-      }
     }
   }
   if (!failure.empty())

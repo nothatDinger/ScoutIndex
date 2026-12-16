@@ -88,3 +88,29 @@ python benchmark/kernels/analyze_c4_timing.py /tmp/c4-avx512 /tmp/c4-amx --tp 4 
 ```
 
 The default is off. The server builds the AMX extension only when requested. If the build, runtime probe or head count check fails, the server logs a warning and uses the original CPU scorer. Check the analyzer's AMX-BF16 count for the scored layers across ranks. Compare `score_ms`, `gap_ms` and `period_ms` in that order, then repeat with sampling disabled for end-to-end throughput. A faster scorer can still be hidden by other work. BF16 input conversion and changes to reduction order can affect close scores and Top-K ties. Validate task accuracy on representative prompts before deploying.
+
+## Measure batched scoring and AVX-512 Top-K (P0)
+
+First hold the scorer fixed and measure CPU scoring through writing the int32 indices. Use `--amx` for AMX-BF16 with the same strict preflight as above. Omit it to use the original FP32 scorer. The four-way benchmark requires AVX-512F and POPCNT.
+
+```bash
+python benchmark/kernels/bench_cpu_indexer.py --p0 --amx --threads 11 --rounds 64
+python benchmark/kernels/bench_cpu_indexer.py --p0 --amx --threads 11 --rounds 64 --fp4
+```
+
+Each round runs all four modes on the same inputs in shuffled order. The benchmark reports p50, p95, the median of paired speedup ratios and the number of rows using AVX-512 selection. It checks the selected sets outside the timed interval. Different indices at a tied cutoff are counted separately and must preserve the selected scores. The microbenchmark excludes CUDA transfers, writer waits and TP collectives.
+
+For the server, keep the fused configuration, CPU placement and `SGLANG_DSV4_CPU_INDEXER_AMX` fixed. Restart for each row and save samples in separate directories. Both new switches default to zero and apply only to DeepSeek V4 CPU index decode.
+
+| Mode | `SGLANG_DSV4_CPU_INDEXER_AVX512_TOPK` | `SGLANG_DSV4_CPU_INDEXER_BATCH` |
+| --- | --- | --- |
+| original | 0 | 0 |
+| avx512_topk | 1 | 0 |
+| batch | 0 | 1 |
+| batch+avx512_topk | 1 | 1 |
+
+Batching groups ready rows into one native call, distributing 16-key tiles across one OpenMP team. With both switches enabled the team also selects in parallel across rows. Rows with outstanding writes retain the existing page readiness checks. Short rows keep their original indices and padding.
+
+AVX-512 selection uses FP32 scores and writes indices in ascending logical position. As with PyTorch CPU largest Top-K, NaNs rank above positive infinity. When only some equal scores or NaNs fit, the earliest positions win. This keeps ties on the vector path. Both index order and membership at a tied cutoff can differ from `torch.topk(sorted=False)`. Check model accuracy and HiSparse cache behavior on representative prompts. On CPUs without the required instructions the server uses PyTorch selection.
+
+Check the analyzer's batched row count and AVX-512 row count against all scored rows. Batching adds no graph breaks. Compare `score_ms` and `select_ms` together, then check `cpu_ms`, `gap_ms` and `period_ms` for the effect on decode. Repeat with sampling disabled to measure end-to-end throughput.
