@@ -1583,7 +1583,7 @@ class TestC4CPUIndexer(unittest.TestCase):
         "requires accelerator graphs and a mapped host allocation",
     )
     def test_decode_graph_replays_index_store_cpu_topk_and_gpu_consumer(self):
-        for mode in ("baseline", "split", "fused"):
+        for mode in ("baseline", "split", "fused", "in_graph"):
             with (
                 self.subTest(mode=mode),
                 envs.SGLANG_DSV4_C4_INDEX_GRAPH_MODE.override(mode),
@@ -1714,7 +1714,14 @@ class TestC4CPUIndexer(unittest.TestCase):
                 stream=device_module.Stream(),
             ):
                 step()
-            self.assertEqual(len(graph._break_fns), 4 if mode == "fused" else 5)
+            expected_breaks = (
+                3
+                if mode == "in_graph" and device == "cuda"
+                else 4
+                if mode in ("fused", "in_graph")
+                else 5
+            )
+            self.assertEqual(len(graph._break_fns), expected_breaks)
 
         # First replay grows beyond the dummy capture lengths. The next replay
         # swaps physical pages, appends different keys, and activates a padded row.
@@ -1759,6 +1766,804 @@ class TestC4CPUIndexer(unittest.TestCase):
                     self.assertGreaterEqual(layer["d2h_ms"], 0)
                     self.assertGreaterEqual(layer["gap_ms"], 0)
                     self.assertGreaterEqual(layer["h2d_ms"], 0)
+
+    def test_dirty_slot_hist_topk_and_tail_merge_exact_parity(self):
+        import math
+
+        from sglang.kernels.ops.kvcache.dsv4_index_k_cache import index_key_views
+        from sglang.srt.layers.attention.dsv4.cpu_indexer import (
+            _cpu_kernel,
+            _dequantize_query,
+            _value_table,
+            cpu_index_topk,
+        )
+
+        def deterministic_ref_topk(
+            scores_row: list[float], length: int, k: int
+        ) -> list[int]:
+            if length <= k:
+                return sorted(list(range(length)) + [-1] * (k - length))
+            ranked = sorted(
+                range(length),
+                key=lambda p: (
+                    0 if math.isnan(scores_row[p]) else 1,
+                    0.0 if math.isnan(scores_row[p]) else -scores_row[p],
+                    p,
+                ),
+            )
+            return sorted(ranked[:k])
+
+        def random_finite_fp8_bytes(shape: tuple[int, ...]) -> torch.Tensor:
+            t = torch.randint(0, 254, shape, dtype=torch.uint8)
+            # In float8_e4m3fn, 0x7F (127) and 0xFF (255) encode NaN.
+            t = torch.where(t == 0x7F, torch.tensor(0x7E, dtype=torch.uint8), t)
+            return t
+
+        torch.manual_seed(2026)
+        kernel = _cpu_kernel()
+        page_size = 64
+        num_pages = 10
+        rows = 5
+        heads = 32
+        topk = 8
+
+        page_table = torch.tensor(
+            [
+                [1, 2, 3],
+                [2, 4, 5],
+                [6, 0, 0],
+                [7, 8, 9],
+                [3, 1, 6],
+            ],
+            dtype=torch.int32,
+        )
+        lengths = torch.tensor([145, 9, 5, 0, 129], dtype=torch.int32)
+        write_locs = torch.tensor(
+            [
+                3 * 64 + 16,  # row 0 tail (pos 144) & row 4 interior (pos 16)
+                2 * 64 + 8,  # row 1 tail (pos 8) & row 0 interior (pos 72)
+                6 * 64 + 0,  # row 4 tail (pos 128) & row 2 pos 0
+                1 * 64 + 3,  # row 0 interior (pos 3) & row 4 interior (pos 67)
+            ],
+            dtype=torch.int64,
+        )
+        dirty_meta = torch.empty((rows, 4 + 2 * 16), dtype=torch.int32)
+        has_scored = kernel.build_dirty_meta(
+            page_table, lengths, write_locs, page_size, topk, 0, rows, dirty_meta
+        )
+        self.assertTrue(has_scored)
+        self.assertEqual(dirty_meta[1, 0].item(), 9)
+        self.assertEqual(dirty_meta[1, 1].item(), 1)
+        self.assertEqual(dirty_meta[1, 2].item(), 1)
+        self.assertEqual(dirty_meta[0, 2].item(), 0)
+        self.assertGreaterEqual(dirty_meta[0, 1].item(), 2)
+
+        for is_fp4 in (False, True):
+            for preshuffle in (False, True) if not is_fp4 else (False,):
+                page_bytes = page_size * (68 if is_fp4 else 132)
+                payload = random_finite_fp8_bytes((num_pages, page_bytes))
+                keys_v, scales_v = index_key_views(
+                    payload, None, page_size, is_fp4, preshuffle
+                )
+                if is_fp4:
+                    scales_v.random_(124, 130)
+                    q_raw = (
+                        torch.randint(0, 256, (rows, heads, 64), dtype=torch.uint8),
+                        torch.randint(125, 129, (rows, heads, 4), dtype=torch.uint8),
+                    )
+                    values = _value_table(None)
+                    score_fn = kernel.fp4_scores
+                else:
+                    scales_v.fill_(1.0)
+                    # Force exact boundary ties and two explicit NaN slots (one historical,
+                    # one live dirty slot at 3*64+16) to verify NaN & ascending-pos tie order.
+                    for dup in range(2, 14):
+                        keys_v[1, 0, dup].copy_(keys_v[1, 0, 1])
+                    keys_v[1, 0, 5].fill_(0x7F)
+                    keys_v[3, 1, 0].fill_(0x7F)
+                    q_raw = random_finite_fp8_bytes((rows, heads, 128)).view(FP8_DTYPE)
+                    values = _value_table(FP8_DTYPE)
+                    score_fn = kernel.fp8_scores
+
+                q_f32 = _dequantize_query(q_raw, FP8_DTYPE, False)
+                w_f32 = (
+                    torch.rand((rows, heads), dtype=torch.float32) + 0.2
+                ).contiguous()
+
+                full_scores = []
+                for r in range(rows):
+                    ln = int(lengths[r].item())
+                    if ln > 0:
+                        s_r = score_fn(
+                            q_f32[r],
+                            w_f32[r],
+                            keys_v,
+                            scales_v,
+                            page_table[r],
+                            ln,
+                            values,
+                            1,
+                        ).tolist()
+                    else:
+                        s_r = []
+                    full_scores.append(s_r)
+
+                saved_slots = {}
+                for slot in write_locs.tolist():
+                    pg, sl = slot // page_size, slot % page_size
+                    saved_slots[slot] = (
+                        keys_v[pg, sl // 16, sl % 16].clone(),
+                        scales_v[pg, sl // 16, sl % 16].clone(),
+                    )
+
+                for use_batch in (False, True):
+                    for use_simd in (False, True):
+                        for n_init, n_local in ((0, 0), (2, 2)):
+                            for slot in saved_slots:
+                                pg, sl = slot // page_size, slot % page_size
+                                keys_v[pg, sl // 16, sl % 16].fill_(0xFF)
+
+                            hist_idx = torch.empty((rows, topk), dtype=torch.int32)
+                            hist_val = torch.empty((rows, topk), dtype=torch.float32)
+                            hist_fn = (
+                                kernel.fp4_hist_topk if is_fp4 else kernel.fp8_hist_topk
+                            )
+                            hist_fn(
+                                q_f32,
+                                w_f32,
+                                keys_v,
+                                scales_v,
+                                page_table,
+                                dirty_meta,
+                                values,
+                                2,
+                                hist_idx,
+                                hist_val,
+                                False,
+                                use_simd,
+                                use_batch,
+                                n_init,
+                                n_local,
+                            )
+
+                            for slot, (k_bak, s_bak) in saved_slots.items():
+                                pg, sl = slot // page_size, slot % page_size
+                                keys_v[pg, sl // 16, sl % 16].copy_(k_bak)
+                                scales_v[pg, sl // 16, sl % 16].copy_(s_bak)
+
+                            merged = torch.empty((rows, topk), dtype=torch.int32)
+                            merge_fn = (
+                                kernel.fp4_tail_merge
+                                if is_fp4
+                                else kernel.fp8_tail_merge
+                            )
+                            merge_fn(
+                                hist_idx,
+                                hist_val,
+                                dirty_meta,
+                                q_f32,
+                                w_f32,
+                                keys_v,
+                                scales_v,
+                                values,
+                                n_init,
+                                n_local,
+                                merged,
+                            )
+
+                            expected = []
+                            for r in range(rows):
+                                ln = int(lengths[r].item())
+                                sr = list(full_scores[r])
+                                if n_init > 0:
+                                    for p in range(min(ln, n_init)):
+                                        sr[p] = float("inf")
+                                if n_local > 0:
+                                    for p in range(max(0, ln - n_local), ln):
+                                        sr[p] = float("inf")
+                                expected.append(deterministic_ref_topk(sr, ln, topk))
+                            self.assertEqual(
+                                merged.sort(dim=-1).values.tolist(), expected
+                            )
+                            if (
+                                n_init == 0
+                                and n_local == 0
+                                and kernel.avx512_topk_available()
+                            ):
+                                ref = cpu_index_topk(
+                                    q_raw,
+                                    w_f32,
+                                    (payload, None),
+                                    page_table,
+                                    lengths.tolist(),
+                                    (rows, topk),
+                                    page_size=page_size,
+                                    fp8_dtype=FP8_DTYPE,
+                                    preshuffle=preshuffle,
+                                    weight_scale=1.0,
+                                    num_threads=2,
+                                    use_avx512_topk=True,
+                                    use_batch=False,
+                                )
+                                self.assertEqual(
+                                    merged.sort(dim=-1).values.tolist(),
+                                    ref.sort(dim=-1).values.tolist(),
+                                )
+
+    def test_mailbox_worker_multi_layer_and_multi_plan_concurrency(self):
+        from sglang.kernels.ops.kvcache.dsv4_index_k_cache import index_key_views
+        from sglang.srt.layers.attention.dsv4.cpu_indexer import (
+            _cpu_kernel,
+            _dequantize_query,
+            _value_table,
+            cpu_index_topk,
+        )
+
+        def random_finite_fp8_bytes(shape: tuple[int, ...]) -> torch.Tensor:
+            t = torch.randint(0, 254, shape, dtype=torch.uint8)
+            return torch.where(t == 0x7F, torch.tensor(0x7E, dtype=torch.uint8), t)
+
+        torch.manual_seed(99)
+        kernel = _cpu_kernel()
+        page_size = 64
+        num_layers = 4
+        heads = 32
+        topk = 8
+        worker = kernel.C4MailboxWorker()
+        try:
+            for local_rows in (2, 4):
+                num_pages = 8
+                page_table = (
+                    torch.arange(1, 1 + local_rows * 2, dtype=torch.int32).reshape(
+                        local_rows, 2
+                    )
+                    % num_pages
+                )
+                lengths = torch.full((local_rows,), 100, dtype=torch.int32)
+                lengths[-1] = 4
+                write_locs = torch.tensor(
+                    [int(page_table[0, 1].item()) * page_size + 35], dtype=torch.int64
+                )
+
+                step_ctrl = torch.zeros((8,), dtype=torch.int64)
+                mailbox_sync = torch.zeros((num_layers, 16), dtype=torch.int64)
+                dirty_meta = torch.zeros((local_rows, 4 + 2 * 8), dtype=torch.int32)
+                has_scored = kernel.build_dirty_meta(
+                    page_table,
+                    lengths,
+                    write_locs,
+                    page_size,
+                    topk,
+                    0,
+                    local_rows,
+                    dirty_meta,
+                )
+                self.assertTrue(has_scored)
+
+                plan = kernel.C4MailboxPlan(
+                    num_layers, local_rows, topk, heads, page_size, False
+                )
+                plan.bind_control(step_ctrl, mailbox_sync, dirty_meta)
+
+                layer_assets = []
+                values = _value_table(FP8_DTYPE)
+                for p in range(num_layers):
+                    payload = random_finite_fp8_bytes((num_pages, page_size * 132))
+                    keys_v, scales_v = index_key_views(
+                        payload, None, page_size, False, False
+                    )
+                    scales_v.copy_(torch.rand_like(scales_v) + 0.25)
+                    in_q = random_finite_fp8_bytes((local_rows, heads, 128))
+                    in_w = (torch.rand((local_rows, heads)) + 0.1).to(torch.bfloat16)
+                    out_idx = torch.empty((local_rows, topk), dtype=torch.int32)
+                    out_val = torch.empty((local_rows, topk), dtype=torch.float32)
+                    plan.configure_layer(
+                        p,
+                        2 * p + 1,
+                        keys_v,
+                        scales_v,
+                        values,
+                        1.0,
+                        False,
+                        in_q,
+                        None,
+                        in_w,
+                        out_idx,
+                        out_val,
+                    )
+                    layer_assets.append(
+                        (payload, keys_v, scales_v, in_q, in_w, out_idx, out_val)
+                    )
+
+                seq = worker.allocate_step_seq()
+                step_ctrl[0] = seq
+                step_ctrl[1] = 1
+                step_ctrl[2] = 1
+                worker.kick_plan(
+                    plan, seq, page_table, 2, False, True, True, 0, 0, True
+                )
+                for p in range(num_layers):
+                    mailbox_sync[p, 0] = seq
+                worker.wait_step(seq)
+
+                stats = plan.layer_stats()
+                self.assertEqual(len(stats), num_layers)
+                for p, (
+                    payload,
+                    keys_v,
+                    scales_v,
+                    in_q,
+                    in_w,
+                    out_idx,
+                    out_val,
+                ) in enumerate(layer_assets):
+                    self.assertEqual(mailbox_sync[p, 8].item(), seq)
+                    self.assertEqual(stats[p]["layer"], 2 * p + 1)
+                    self.assertEqual(stats[p]["rows"], local_rows - 1)
+                    q_fp8 = in_q.view(FP8_DTYPE)
+                    q_f32 = _dequantize_query(q_fp8, FP8_DTYPE, False)
+                    w_f32 = in_w.float()
+                    merged = torch.empty_like(out_idx)
+                    kernel.fp8_tail_merge(
+                        out_idx,
+                        out_val,
+                        dirty_meta,
+                        q_f32,
+                        w_f32,
+                        keys_v,
+                        scales_v,
+                        values,
+                        0,
+                        0,
+                        merged,
+                    )
+                    ref = cpu_index_topk(
+                        q_fp8,
+                        w_f32,
+                        (payload, None),
+                        page_table,
+                        lengths.tolist(),
+                        (local_rows, topk),
+                        page_size=page_size,
+                        fp8_dtype=FP8_DTYPE,
+                        preshuffle=False,
+                        weight_scale=1.0,
+                        use_avx512_topk=True,
+                    )
+                    self.assertEqual(
+                        merged.sort(dim=-1).values.tolist(),
+                        ref.sort(dim=-1).values.tolist(),
+                    )
+        finally:
+            worker.close()
+
+    def test_in_graph_21_csa_uses_three_breaks_and_reports_timing(self):
+        import sglang.srt.layers.attention.dsv4.cpu_indexer as cpu_idx_mod
+        from sglang.kernels.ops.kvcache.dsv4_index_k_cache import index_key_views
+        from sglang.srt.layers.attention.dsv4.cpu_indexer import (
+            _cpu_kernel,
+            _dequantize_query,
+            _value_table,
+        )
+
+        count = 21
+        table = torch.tensor([[1, 2]], dtype=torch.int32)
+        lengths = torch.zeros(1, dtype=torch.int32)
+        inputs = torch.zeros(count, 1, 1, 128).to(FP8_DTYPE)
+        weights = torch.ones(1, 1)
+        outputs = torch.full((count, 1, 1), -99, dtype=torch.int32)
+        buffers = torch.zeros(count, 3, 64 * 132, dtype=torch.uint8)
+        buffers[:, :, 64 * 128 :].view(torch.float32).fill_(1)
+        keys = buffers[:, :, : 64 * 128].view(FP8_DTYPE).view(count, 3, 64, 128)
+        layers = []
+        for i in range(count):
+            keys[i, 1, i, 0] = 4
+            keys[i, 1, i + 1, 1] = 5
+            layers.append(
+                SimpleNamespace(
+                    layer_id=2 * i,
+                    use_fp4_indexer=False,
+                    weight_scale=1,
+                    compressor=object(),
+                )
+            )
+            if i:
+                target = SimpleNamespace(
+                    layer_id=2 * i,
+                    indexer=layers[i],
+                    predict_index_query=lambda x, pos, i=i: (inputs[i], weights),
+                )
+                layers[i - 1].next_index_attention = lambda target=target: target
+
+        backend = C4IndexerBackendMixin()
+        backend._forward_prepare_normal = Mock(return_value=(inputs[0], weights))
+        backend.forward_indexer_compressor = Mock()
+        backend.token_to_kv_pool = SimpleNamespace(
+            layer_mapping={2 * i: DeepSeekV4LayerItem(4, i) for i in range(count)},
+            get_host_index_k_buffers=lambda layer: (buffers[layer // 2], None),
+            get_index_k_with_scale_buffer=lambda layer: buffers[layer // 2],
+        )
+        backend.hisparse_coordinator = SimpleNamespace(
+            swap_in_selected_pages=lambda top_k_result, **_: top_k_result
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE, req_pool_indices=torch.tensor([0])
+        )
+        core = SimpleNamespace(
+            positions=torch.tensor([259]), c4_sparse_page_indices=outputs[0]
+        )
+
+        # Emulate GPU stream/segment capture and %globaltimer on CPU so all 21 CSAs
+        # run through the real C4MailboxPlan + C4MailboxWorker + C4Timing path.
+        active_seg_ops: list[list] = []
+        capturing = False
+        fake_timer_ns = [1_000_000_000]
+
+        def next_timer_ns() -> int:
+            fake_timer_ns[0] += 1_000_000  # +1.0 ms per GPU timestamp
+            return fake_timer_ns[0]
+
+        def enqueue_or_run(fn):
+            if capturing:
+                active_seg_ops[-1].append(fn)
+            else:
+                fn()
+
+        def fake_alloc_mapped(shape, dtype, target_device):
+            del target_device
+            t = torch.zeros(shape, dtype=dtype, device="cpu")
+            return t, t
+
+        class _FakeCPUStream:
+            def wait_stream(self, other):
+                del other
+
+            def wait_event(self, event):
+                del event
+
+            def record_event(self):
+                return _FakeEvent()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        fake_stream = _FakeCPUStream()
+        fake_dev_mod = SimpleNamespace(
+            current_device=lambda: 0,
+            current_stream=lambda dev=None: fake_stream,
+            Stream=lambda device=None: fake_stream,
+            stream=lambda s: s,
+        )
+
+        def fake_record_q_begin(step_ctrl, mailbox_sync, slot_idx):
+            def op():
+                if int(step_ctrl[1].item()) != 0:
+                    mailbox_sync[slot_idx, 1] = next_timer_ns()
+
+            enqueue_or_run(op)
+
+        def fake_publish_q_ready(step_ctrl, mailbox_sync, slot_idx):
+            # When capturing Segment 2, capture the host destination copy too!
+            def op():
+                seq = int(step_ctrl[0].item())
+                if int(step_ctrl[1].item()) != 0:
+                    mailbox_sync[slot_idx, 2] = next_timer_ns()
+                mailbox_sync[slot_idx, 0] = seq
+
+            enqueue_or_run(op)
+
+        def fake_record_step_timer(step_ctrl, field_idx):
+            def op():
+                if int(step_ctrl[1].item()) != 0:
+                    step_ctrl[field_idx] = next_timer_ns()
+
+            enqueue_or_run(op)
+
+        kernel = _cpu_kernel()
+        values = _value_table(FP8_DTYPE)
+
+        def fake_wait_and_tail_merge(
+            *,
+            step_ctrl,
+            mailbox_sync,
+            hist_indices,
+            hist_scores,
+            dirty_meta,
+            q,
+            weights,
+            kv_payload,
+            out_indices,
+            slot_idx,
+            page_size,
+            fp8_dtype,
+            preshuffle=False,
+            weight_scale=1.0,
+            num_init_tokens=0,
+            num_local_tokens=0,
+        ):
+            def op():
+                sample = int(step_ctrl[1].item()) != 0
+                has_scored = int(step_ctrl[2].item()) != 0
+                seq = int(step_ctrl[0].item())
+                if sample:
+                    mailbox_sync[slot_idx, 9] = next_timer_ns()
+                if has_scored:
+                    while int(mailbox_sync[slot_idx, 8].item()) < seq:
+                        pass
+                if sample:
+                    mailbox_sync[slot_idx, 10] = next_timer_ns()
+                q_f32 = _dequantize_query(q, fp8_dtype, False)
+                w_f32 = (
+                    weights.float().reshape(q_f32.shape[:2]) * weight_scale
+                ).contiguous()
+                k_v, s_v = index_key_views(
+                    kv_payload, None, page_size, False, preshuffle
+                )
+                kernel.fp8_tail_merge(
+                    hist_indices,
+                    hist_scores,
+                    dirty_meta,
+                    q_f32,
+                    w_f32,
+                    k_v,
+                    s_v,
+                    values,
+                    num_init_tokens,
+                    num_local_tokens,
+                    out_indices,
+                )
+                if sample:
+                    mailbox_sync[slot_idx, 11] = next_timer_ns()
+
+            enqueue_or_run(op)
+
+        orig_stage_d2h = cpu_idx_mod._C4MailboxWorkspace.stage_query_d2h
+
+        def capturable_stage_d2h(self_ws, slot_idx, q, w, row_slice, **kw):
+            if not capturing:
+                return orig_stage_d2h(
+                    self_ws,
+                    slot_idx,
+                    q,
+                    w,
+                    row_slice,
+                    record_stream=False,
+                    emit_event=kw["emit_event"],
+                )
+
+            def copy_op():
+                orig_stage_d2h(
+                    self_ws,
+                    slot_idx,
+                    q,
+                    w,
+                    row_slice,
+                    record_stream=False,
+                    emit_event=False,
+                )
+
+            active_seg_ops[-1].append(copy_op)
+            return _FakeEvent() if kw["emit_event"] else None
+
+        graph = bcg.BreakableCUDAGraph()
+
+        def begin_seg():
+            nonlocal capturing
+            active_seg_ops.append([])
+            capturing = True
+
+        def end_seg():
+            nonlocal capturing
+            ops = list(active_seg_ops[-1])
+            capturing = False
+            seg = Mock()
+            seg.replay = lambda ops=ops: [fn() for fn in ops]
+            graph._segments.append(seg)
+
+        recorder = Mock(
+            retain_for_replay=bcg._weak_ref_if_tensor,
+            register_eager_call=graph._break_fns.append,
+            begin_next_segment=begin_seg,
+            end_current_segment=end_seg,
+        )
+
+        with (
+            envs.SGLANG_DSV4_C4_INDEX_GRAPH_MODE.override("in_graph"),
+            envs.SGLANG_DEBUG_INDEX_AHEAD_SCORING.override("target_main"),
+            patch(
+                "sglang.srt.mem_cache.pool_host.common.alloc_mapped_host_buffer",
+                fake_alloc_mapped,
+            ),
+            patch(
+                "sglang.kernels.ops.attention.dsv4.c4_tail_merge.c4_record_q_begin",
+                fake_record_q_begin,
+            ),
+            patch(
+                "sglang.kernels.ops.attention.dsv4.c4_tail_merge.c4_publish_q_ready",
+                fake_publish_q_ready,
+            ),
+            patch(
+                "sglang.kernels.ops.attention.dsv4.c4_tail_merge.c4_record_step_timer",
+                fake_record_step_timer,
+            ),
+            patch(
+                "sglang.kernels.ops.attention.dsv4.c4_tail_merge.c4_wait_and_tail_merge",
+                fake_wait_and_tail_merge,
+            ),
+            patch.object(
+                cpu_idx_mod._C4MailboxWorkspace, "stage_query_d2h", capturable_stage_d2h
+            ),
+            patch.object(cpu_idx_mod, "get_current_stream", return_value=fake_stream),
+            patch.object(cpu_idx_mod, "_query_copy_stream", return_value=fake_stream),
+            patch.object(torch, "get_device_module", return_value=fake_dev_mod),
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(torch.cuda, "Event", _FakeEvent),
+            patch.object(bcg, "get_device_module", return_value=torch.cpu),
+        ):
+            # Force in_graph activation even though test tensors live on CPU.
+            orig_collect = __import__(
+                "sglang.srt.layers.attention.dsv4.indexer",
+                fromlist=["_collect_predicted_csa_chain"],
+            )._collect_predicted_csa_chain
+            lengths.zero_()
+            begin_seg()
+            with (
+                bcg.use_breakable_capture_recorder(recorder),
+                patch.object(
+                    torch.Tensor,
+                    "device",
+                    property(lambda t: SimpleNamespace(type="cuda", index=0)),
+                ),
+            ):
+                pass
+            # Instead of patching Tensor.device globally, patch raw_indicescheck via helper:
+            active_seg_ops.clear()
+            graph._segments.clear()
+            graph._break_fns.clear()
+            begin_seg()
+            with (
+                bcg.use_breakable_capture_recorder(recorder),
+                patch.object(
+                    cpu_idx_mod.CPUDecodeIndexer,
+                    "can_use_in_graph",
+                    staticmethod(lambda pool, lid: True),
+                ),
+            ):
+                backend.forward_metadata = SimpleNamespace(
+                    core_metadata=core,
+                    indexer_metadata=PagedIndexerMetadata(
+                        256,
+                        64,
+                        table,
+                        lengths,
+                        True,
+                        cpu_decode=True,
+                        cpu_write_locs=torch.tensor([128]),
+                    ),
+                )
+                # Run L0..L20 forcing graph_mode="in_graph" via cuda check patch in indexer.
+                for i, indexer in enumerate(layers):
+                    out_view = Mock(wraps=outputs[i])
+                    core.c4_sparse_raw_indices = outputs[i]
+                    if i == 0:
+                        with patch.object(
+                            cpu_idx_mod,
+                            "_get_mailbox_workspace",
+                            wraps=lambda **kw: cpu_idx_mod._C4MailboxWorkspace(
+                                device=torch.device("cpu"),
+                                pool=kw["pool"],
+                                page_size=kw["page_size"],
+                                global_rows=kw["global_rows"],
+                                local_rows=kw["local_rows"],
+                                topk=kw["topk"],
+                                heads=kw["heads"],
+                                fp4=kw["fp4"],
+                                w_dtype=kw["w_dtype"],
+                                chain=kw["chain"],
+                                fp8_dtype=kw["fp8_dtype"],
+                                preshuffle=kw["preshuffle"],
+                                kernel_mod=kernel,
+                                worker=cpu_idx_mod._shared_mailbox_worker(0, kernel),
+                            ),
+                        ):
+                            cpu_indexer = (
+                                backend.forward_metadata.indexer_metadata.cpu_indexer
+                            )
+                            chain = orig_collect(indexer)
+                            cpu_indexer.stage_query(
+                                inputs[0],
+                                weights,
+                                backend.token_to_kv_pool,
+                                indexer.layer_id,
+                                1,
+                                outputs[0].shape,
+                                in_graph_chain=chain,
+                                fp8_dtype=FP8_DTYPE,
+                                preshuffle=False,
+                            )
+                            t0 = indexer.next_index_attention()
+                            pq, pw = t0.predict_index_query(weights, core.positions)
+                            s0 = cpu_indexer.predict_in_graph(
+                                batch,
+                                t0.layer_id,
+                                pq,
+                                pw,
+                                outputs[0].shape,
+                                num_reqs=1,
+                                fp8_dtype=FP8_DTYPE,
+                                preshuffle=False,
+                                weight_scale=t0.indexer.weight_scale,
+                                slot_idx=0,
+                                stage_in_graph=False,
+                            )
+                            cpu_indexer.write_topk(
+                                outputs[0],
+                                fp8_dtype=FP8_DTYPE,
+                                preshuffle=False,
+                                weight_scale=indexer.weight_scale,
+                                prediction=None,
+                                in_graph_stage0=s0,
+                            )
+                    else:
+                        backend.forward_c4_indexer(weights, weights, indexer, batch)
+                    del out_view
+            end_seg()
+
+            # Verify 21 CSAs produce ONLY 3 breaks and 4 segments!
+            self.assertIsNone(batch.index_prediction)
+            self.assertEqual(len(graph._break_fns), 3)
+            self.assertEqual(len(graph._segments), 4)
+
+            for dim, length in ((0, 64), (1, 65), (0, 0)):
+                inputs.zero_()
+                inputs[..., dim] = 1
+                lengths.fill_(length)
+                keys[-1, 2, 0, 1] = 8
+                outputs.fill_(-99)
+                graph.replay()
+                expected = [i + dim for i in range(count)] if length else [-1] * count
+                if length == 65:
+                    expected[-1] = 64
+                self.assertEqual(outputs.flatten().tolist(), expected)
+
+            with (
+                TemporaryDirectory() as tmp,
+                patch.object(c4_timing, "_event", _FakeEvent),
+            ):
+                probe = c4_timing.C4Timing(tmp, 5, 0)
+                wrapper = SimpleNamespace(replay=lambda key, fb: graph.replay())
+                key = SimpleNamespace(size=1)
+                for base, length in ((5, 64), (10, 0)):
+                    inputs.zero_()
+                    inputs[..., 0] = 1
+                    lengths.fill_(length)
+                    for fid in range(base, base + 4):
+                        probe.replay(
+                            wrapper,
+                            key,
+                            SimpleNamespace(batch_size=1, seq_lens_sum=length * 4),
+                            fid,
+                        )
+                        self.assertEqual(
+                            outputs.flatten().tolist(),
+                            list(range(count)) if length else [-1] * count,
+                        )
+                samples = [
+                    json.loads(line) for line in probe.path.read_text().splitlines()
+                ]
+                self.assertEqual(len(samples), 2)
+                for sample, slots in zip(samples, (64, 0), strict=True):
+                    self.assertEqual(len(sample["layers"]), count)
+                    for i, layer in enumerate(sample["layers"]):
+                        self.assertEqual(layer["layer"], 2 * i)
+                        self.assertEqual(layer["predicted"], i > 0)
+                        self.assertEqual(layer["staged_next"], i < count - 1)
+                        self.assertEqual(layer["slots"], slots)
+                        self.assertEqual(layer["k_wait_ms"], 0)
+                        self.assertEqual(layer["deferred"], 0)
 
 
 if __name__ == "__main__":

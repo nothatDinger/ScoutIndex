@@ -92,13 +92,14 @@ For DeepSeek V4 HiSparse with `SGLANG_INDEX_LAYER_AHEAD=1`, breakable decode gra
 
 | Mode | Next CSA query | Breaks | Graph segments |
 | --- | --- | ---: | ---: |
-| `baseline` (default) | Project after the current TopK and submit the copy in a separate break. | 43 | 44 |
-| `split` | Project before the current key write, insert a bare break, then submit the copy in the current TopK callback. | 43 | 44 |
+| `in_graph` (default on CUDA) | Stage predicted queries and wait on mapped host mailboxes inside the captured CUDA Graph; a persistent C++ worker scores historical slots while the GPU merges live-written slots in-place. | 3 | 4 |
 | `fused` | Use the same order as `split` and omit the bare break. | 23 | 24 |
+| `split` | Project before the current key write, insert a bare break, then submit the copy in the current TopK callback. | 43 | 44 |
+| `baseline` | Project after the current TopK and submit the copy in a separate break. | 43 | 44 |
 
-In `fused`, one break prepares metadata, one stages the first CSA's own query, and each CSA has one CPU TopK break. The first 20 TopK callbacks also launch the next query transfer. The target layer still scores its own keys, and tensor-parallel ranks gather the resulting indices in the following GPU segment.
+In `in_graph`, only the once-per-step metadata preparation and the first CSA's query staging and TopK submission break the graph; all 20 predicted CSAs execute inside a single unbroken CUDA Graph segment without waiting on target-layer key-write drains (`k_wait_ms = 0`). In `fused`, one break prepares metadata, one stages the first CSA's own query, and each CSA has one CPU TopK break.
 
-Hold the batch, sequence lengths, TP layout and CPU thread budget fixed. Compare steady-state decode step latency for `split` and `fused` to estimate the cost of 20 extra graph boundaries at the selected locations. Compare `baseline` and `fused` for the total effect of rescheduling and reducing breaks.
+Hold the batch, sequence lengths, TP layout and CPU thread budget fixed. Compare steady-state decode step latency across `in_graph`, `fused`, `split` and `baseline` to isolate graph segmentation, host callback overhead and live-writer pipeline drains.
 
 ## Server Arguments
 

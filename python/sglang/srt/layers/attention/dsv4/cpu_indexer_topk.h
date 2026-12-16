@@ -84,8 +84,8 @@ kth(float *data, int64_t n, int64_t k) {
 // largest=True, NaNs outrank all numbers, including positive infinity.
 // Break boundary ties by first logical position, independent of the team.
 __attribute__((target("avx512f,popcnt"))) inline bool
-select(const float *scores, int64_t n, int64_t k, float *scratch,
-       int32_t *out) {
+select(const float *scores, int64_t n, int64_t k, float *scratch, int32_t *out,
+       float *out_scores = nullptr) {
   int64_t nans = 0;
   for (int64_t i = 0; i < n; i += 16) {
     const auto mask = valid(n - i);
@@ -133,15 +133,19 @@ select(const float *scores, int64_t n, int64_t k, float *scratch,
     const int64_t next = count + __builtin_popcount(keep);
     if (next > k)
       return false;
-    if (keep)
+    if (keep) {
       _mm512_mask_compressstoreu_epi32(out + count, keep, ids);
+      if (out_scores)
+        _mm512_mask_compressstoreu_ps(out_scores + count, keep, x);
+    }
     count = next;
     ids = _mm512_add_epi32(ids, _mm512_set1_epi32(16));
   }
   return count == k;
 }
 #else
-inline bool select(const float *, int64_t, int64_t, float *, int32_t *) {
+inline bool select(const float *, int64_t, int64_t, float *, int32_t *,
+                   float * = nullptr) {
   return false;
 }
 #endif

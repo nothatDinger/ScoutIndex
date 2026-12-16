@@ -161,11 +161,31 @@ C4_PACK inline __m512i decode_fp4(__m128i bytes, uint8_t exponent,
   return _mm512_permutexvar_epi16(_mm512_load_si512(order), (__m512i)bf16);
 }
 
+inline bool is_dirty_slot(int64_t pos, const int32_t *dirty_pairs,
+                          int32_t dirty_count) {
+  if (!dirty_count || pos < dirty_pairs[0] ||
+      pos > dirty_pairs[2 * (dirty_count - 1)])
+    return false;
+  int32_t lo = 0, hi = dirty_count - 1;
+  while (lo <= hi) {
+    const int32_t mid = (lo + hi) >> 1;
+    const int32_t cur = dirty_pairs[2 * mid];
+    if (cur == pos)
+      return true;
+    if (cur < pos)
+      lo = mid + 1;
+    else
+      hi = mid - 1;
+  }
+  return false;
+}
+
 template <bool FP4, class Keys, class Scales, class Pages>
-C4_TILE void worker(const PackedQuery &packed, const float *weights,
-                    const Keys &keys, const Scales &scales, const Pages &pages,
-                    int64_t length, int heads, const float *lut, float *scores,
-                    int64_t begin, int64_t end) {
+C4_TILE void
+worker(const PackedQuery &packed, const float *weights, const Keys &keys,
+       const Scales &scales, const Pages &pages, int64_t length, int heads,
+       const float *lut, float *scores, int64_t begin, int64_t end,
+       const int32_t *dirty_pairs = nullptr, int32_t dirty_count = 0) {
   _tile_loadconfig(&config);
   const int64_t tiles_per_page = keys.size(1);
   for (int64_t tile = begin; tile < end; ++tile) {
@@ -173,8 +193,16 @@ C4_TILE void worker(const PackedQuery &packed, const float *weights,
     const auto keys16 = keys[page][tile % tiles_per_page];
     const auto sf = scales[page][tile % tiles_per_page];
     const int valid = std::min<int64_t>(16, length - tile * 16);
+    const bool tile_has_dirty = dirty_count > 0 &&
+                                16 * tile + valid > dirty_pairs[0] &&
+                                16 * tile <= dirty_pairs[2 * (dirty_count - 1)];
     alignas(64) uint16_t block[16][128];
     for (int t = 0; t < valid; ++t) {
+      if (tile_has_dirty &&
+          is_dirty_slot(16 * tile + t, dirty_pairs, dirty_count)) {
+        std::memset(block[t], 0, sizeof(block[t]));
+        continue;
+      }
       const auto row = keys16[t];
       for (int g = 0; g < 4; ++g) {
         __m512i v;
@@ -228,6 +256,11 @@ C4_TILE void worker(const PackedQuery &packed, const float *weights,
       _tile_stored(3, &dots[0][48], 256);
     }
     for (int t = 0; t < valid; ++t) {
+      if (tile_has_dirty &&
+          is_dirty_slot(16 * tile + t, dirty_pairs, dirty_count)) {
+        scores[16 * tile + t] = -std::numeric_limits<float>::infinity();
+        continue;
+      }
       __m512 total = _mm512_setzero_ps();
       for (int h = 0; h < heads; h += 16) {
         const auto relu =
@@ -261,7 +294,8 @@ inline bool check_worker(std::string &failure) {
 template <bool FP4, class Keys, class Scales, class Pages>
 void run(const float *query, const float *weights, const Keys &keys,
          const Scales &scales, const Pages &pages, int64_t length, int heads,
-         const float *lut, int workers, float *scores) {
+         const float *lut, int workers, float *scores,
+         const int32_t *dirty_pairs = nullptr, int32_t dirty_count = 0) {
   PackedQuery packed;
   pack_query(packed, query, heads, lut, FP4);
   const int64_t tiles = (length + 15) / 16;
@@ -271,7 +305,8 @@ void run(const float *query, const float *weights, const Keys &keys,
     const int rank = omp_get_thread_num(), team = omp_get_num_threads();
     if (check_worker(failure)) {
       worker<FP4>(packed, weights, keys, scales, pages, length, heads, lut,
-                  scores, tiles * rank / team, tiles * (rank + 1) / team);
+                  scores, tiles * rank / team, tiles * (rank + 1) / team,
+                  dirty_pairs, dirty_count);
     }
   }
   if (!failure.empty())

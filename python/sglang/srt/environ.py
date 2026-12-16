@@ -2219,9 +2219,10 @@ class Envs:
     # Diagnostic control for predicted queries. All three modes stage the same Q
     # early. Only the thread and start time of its CPU history scoring change.
     SGLANG_DEBUG_INDEX_AHEAD_SCORING = EnvStr("auto")
-    # C4 target_main capture schedule. "split" adds a bare graph boundary
-    # to "fused" while preserving its projection, copy and scoring order.
-    SGLANG_DSV4_C4_INDEX_GRAPH_MODE = EnvStr("baseline")
+    # C4 target_main capture schedule: "in_graph" keeps all predicted CSAs in
+    # one graph segment via mapped host mailboxes and GPU live-slot tail merge;
+    # "fused", "split" and "baseline" retain per-CSA host Top-K breaks.
+    SGLANG_DSV4_C4_INDEX_GRAPH_MODE = EnvStr("in_graph")
     # Opt-in decode graph and C4 handoff measurements. Vary the sampling
     # phase relative to four-token writes and page boundaries.
     SGLANG_DSV4_C4_TIMING_DIR = EnvStr(None)

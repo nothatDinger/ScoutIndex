@@ -5,6 +5,12 @@ from .attn import (
     fused_store_cache,
     get_paged_mqa_logits_metadata,
 )
+from .c4_tail_merge import (
+    c4_publish_q_ready,
+    c4_record_q_begin,
+    c4_record_step_timer,
+    c4_wait_and_tail_merge,
+)
 from .compress import (
     CompressorDecodePlan,
     CompressorPrefillPlan,
@@ -32,6 +38,10 @@ from .utils import make_name
 __all__ = [
     "CompressorDecodePlan",
     "CompressorPrefillPlan",
+    "c4_publish_q_ready",
+    "c4_record_q_begin",
+    "c4_record_step_timer",
+    "c4_wait_and_tail_merge",
     "compress_forward",
     "compress_norm_rope_store",
     "fused_norm_rope_inplace",

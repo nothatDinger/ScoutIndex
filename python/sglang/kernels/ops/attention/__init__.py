@@ -789,3 +789,19 @@ for _op, _module in (
         )
     )
 del _op, _module
+
+for _fn in (
+    "c4_record_q_begin",
+    "c4_publish_q_ready",
+    "c4_record_step_timer",
+    "c4_wait_and_tail_merge",
+):
+    register_kernel(
+        KernelSpec(
+            op=f"attention.{_fn}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.attention.dsv4.c4_tail_merge:{_fn}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _fn

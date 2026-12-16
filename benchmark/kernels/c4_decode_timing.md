@@ -15,25 +15,25 @@ export SGLANG_DISABLE_DSV4_C4_INDEX_OFFLOAD=1
 export SGLANG_INDEX_LAYER_AHEAD=0
 ```
 
-For CPU scoring with fused handoffs, use the same launch command with these variables. Set the thread count to the budget used in your reference run.
+For CPU scoring with zero-break in-graph handoffs (the CUDA default; use `SGLANG_DSV4_C4_INDEX_GRAPH_MODE=fused` to compare against per-CSA host callbacks), use the same launch command with these variables. Set the thread count to the budget used in your reference run.
 
 ```bash
-export SGLANG_DSV4_C4_TIMING_DIR=/tmp/c4-fused
+export SGLANG_DSV4_C4_TIMING_DIR=/tmp/c4-ingraph
 export SGLANG_DSV4_C4_TIMING_EVERY=37
 export SGLANG_DISABLE_DSV4_C4_INDEX_OFFLOAD=0
 export SGLANG_INDEX_LAYER_AHEAD=1
 export SGLANG_DEBUG_INDEX_AHEAD_SCORING=target_main
-export SGLANG_DSV4_C4_INDEX_GRAPH_MODE=fused
+export SGLANG_DSV4_C4_INDEX_GRAPH_MODE=in_graph
 export SGLANG_DSV4_CPU_INDEXER_THREADS=11
 ```
 
 The optional third run uses CPU scoring with each layer's own Q. Keep the CPU settings, set `SGLANG_INDEX_LAYER_AHEAD=0`, `SGLANG_DSV4_C4_INDEX_GRAPH_MODE=baseline` and use a third timing directory. Predicted queries can change Top-K, cache hits and outputs. The two primary runs measure the total change in execution path.
 
 ```bash
-python benchmark/kernels/analyze_c4_timing.py /tmp/c4-gpu /tmp/c4-fused --tp 4 --bs 32
+python benchmark/kernels/analyze_c4_timing.py /tmp/c4-gpu /tmp/c4-ingraph --tp 4 --bs 32
 ```
 
-The analyzer needs only Python 3.10+. It joins ranks by forward ID within each run, excludes incomplete rank sets and skips the first three aligned samples. Check the sequence length ranges and sample counts. For a short smoke test use `--skip 0`. A fused run with 21 local CSAs should report 20 predictions and 20 transfers staged in TopK. Unset `SGLANG_DSV4_C4_TIMING_DIR` to disable sampling. Repeat clean runs with sampling off for throughput claims.
+The analyzer needs only Python 3.10+. It joins ranks by forward ID within each run, excludes incomplete rank sets and skips the first three aligned samples. Check the sequence length ranges and sample counts. For a short smoke test use `--skip 0`. An `in_graph` or `fused` run with 21 local CSAs should report 20 predictions and 20 staged next transfers (`in_graph` records hardware `%globaltimer` intervals for the 20 predicted CSAs inside the single captured graph segment without extra graph breaks). Unset `SGLANG_DSV4_C4_TIMING_DIR` to disable sampling. Repeat clean runs with sampling off for throughput claims.
 
 ## Read the results
 

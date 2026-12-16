@@ -100,6 +100,7 @@ class C4Timing:
         self.anchor = None
         self.used.clear()
         self.prepare_ms = None
+        self.in_graph_reader = None
         token = current_c4_sample.set(self)
         try:
             self.probe_start.record()
@@ -137,11 +138,19 @@ class C4Timing:
             for layer in self.used:
                 layers.append(layer.report(previous))
                 previous = layer.copied
+            if self.in_graph_reader is not None:
+                in_graph_layers, tail_ms = self.in_graph_reader(
+                    previous, self.probe_end
+                )
+                layers.extend(in_graph_layers)
+                self.in_graph_reader = None
+            else:
+                tail_ms = previous.elapsed_time(self.probe_end)
             record.update(
                 head_ms=self.probe_start.elapsed_time(self.prepare_start),
                 prepare_ms=self.prepare_ms,
                 prepare_gap_ms=self.prepare_start.elapsed_time(self.ready),
-                tail_ms=previous.elapsed_time(self.probe_end),
+                tail_ms=tail_ms,
                 layers=layers,
             )
         with self.path.open("a", encoding="utf-8") as output:

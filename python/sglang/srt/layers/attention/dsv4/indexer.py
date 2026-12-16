@@ -550,6 +550,27 @@ def _is_eager_c4_extend(batch: ForwardBatch, metadata: PagedIndexerMetadata) -> 
     )
 
 
+def _collect_predicted_csa_chain(
+    first_indexer: Any,
+) -> tuple[tuple[int, float, bool], ...]:
+    chain: list[tuple[int, float, bool]] = []
+    ref = getattr(first_indexer, "next_index_attention", None)
+    while ref is not None:
+        attn = ref()
+        if attn is None:
+            break
+        idx = attn.indexer
+        chain.append(
+            (
+                int(attn.layer_id),
+                float(idx.weight_scale),
+                bool(getattr(idx, "use_fp4_indexer", False)),
+            )
+        )
+        ref = getattr(idx, "next_index_attention", None)
+    return tuple(chain)
+
+
 class C4IndexerBackendMixin:
     def __init__(self):
         super().__init__()
@@ -894,70 +915,172 @@ class C4IndexerBackendMixin:
 
         if cpu_indexer is not None:
             assert hisparse_decode and raw_indices is not None
-            if prediction is None:
-                cpu_indexer.stage_query(
-                    q_indexer,
-                    weights,
-                    token_to_kv_pool,
-                    c4_indexer.layer_id,
-                    forward_batch.req_pool_indices.numel(),
-                    raw_indices.shape,
-                )
+            preshuffle = aiter_can_use_preshuffle_paged_mqa()
             target_ref = getattr(c4_indexer, "next_index_attention", None)
+            in_graph_active = (
+                prediction is not None and prediction.mailbox_slot is not None
+            )
+            in_graph_chain: tuple[tuple[int, float, bool], ...] = ()
             graph_mode = "baseline"
             if (
-                target_ref is not None
-                and cpu_indexer.ahead_scoring == "target_main"
-                and get_breakable_capture_recorder() is not None
-            ):
-                graph_mode = envs.SGLANG_DSV4_C4_INDEX_GRAPH_MODE.get()
-                if graph_mode not in ("baseline", "split", "fused"):
+                target_ref is not None or in_graph_active
+            ) and cpu_indexer.ahead_scoring == "target_main":
+                configured_mode = envs.SGLANG_DSV4_C4_INDEX_GRAPH_MODE.get()
+                if configured_mode not in ("baseline", "split", "fused", "in_graph"):
                     raise ValueError(
-                        "SGLANG_DSV4_C4_INDEX_GRAPH_MODE expects baseline, split or fused"
+                        "SGLANG_DSV4_C4_INDEX_GRAPH_MODE expects baseline, split, "
+                        "fused or in_graph"
                     )
-            stage_with_topk = graph_mode != "baseline"
+                if in_graph_active:
+                    graph_mode = "in_graph"
+                elif configured_mode == "in_graph" and target_ref is not None:
+                    in_graph_chain = _collect_predicted_csa_chain(c4_indexer)
+                    if (
+                        in_graph_chain
+                        and raw_indices.device.type == "cuda"
+                        and cpu_indexer.can_use_in_graph(
+                            token_to_kv_pool, c4_indexer.layer_id
+                        )
+                    ):
+                        graph_mode = "in_graph"
+                    elif get_breakable_capture_recorder() is not None:
+                        graph_mode = "fused"
+                elif (
+                    get_breakable_capture_recorder() is not None
+                    and target_ref is not None
+                ):
+                    graph_mode = configured_mode
 
-            def predict_next():
-                target = target_ref()
-                pred_q, pred_weights = target.predict_index_query(x, positions)
-                return cpu_indexer.predict(
-                    forward_batch,
-                    target.layer_id,
-                    pred_q,
-                    pred_weights,
-                    token_to_kv_pool,
-                    raw_indices.shape,
+            if graph_mode == "in_graph":
+                num_reqs = forward_batch.req_pool_indices.numel()
+                if prediction is None:
+                    cpu_indexer.stage_query(
+                        q_indexer,
+                        weights,
+                        token_to_kv_pool,
+                        c4_indexer.layer_id,
+                        num_reqs,
+                        raw_indices.shape,
+                        in_graph_chain=in_graph_chain,
+                        fp8_dtype=FP8_DTYPE,
+                        preshuffle=preshuffle,
+                    )
+                    target = target_ref()
+                    pred_q, pred_weights = target.predict_index_query(x, positions)
+                    in_graph_stage0 = cpu_indexer.predict_in_graph(
+                        forward_batch,
+                        target.layer_id,
+                        pred_q,
+                        pred_weights,
+                        raw_indices.shape,
+                        num_reqs=num_reqs,
+                        fp8_dtype=FP8_DTYPE,
+                        preshuffle=preshuffle,
+                        weight_scale=target.indexer.weight_scale,
+                        slot_idx=0,
+                        stage_in_graph=False,
+                    )
+                    if not skip_compressor:
+                        self.forward_indexer_compressor(
+                            x=x,
+                            forward_batch=forward_batch,
+                            layer_id=c4_indexer.layer_id,
+                            compressor=c4_indexer.compressor,
+                        )
+                    cpu_indexer.write_topk(
+                        raw_indices,
+                        fp8_dtype=FP8_DTYPE,
+                        preshuffle=preshuffle,
+                        weight_scale=c4_indexer.weight_scale,
+                        prediction=None,
+                        in_graph_stage0=in_graph_stage0,
+                    )
+                else:
+                    assert prediction.mailbox_slot is not None
+                    if target_ref is not None:
+                        target = target_ref()
+                        if target is not None:
+                            pred_q, pred_weights = target.predict_index_query(
+                                x, positions
+                            )
+                            cpu_indexer.predict_in_graph(
+                                forward_batch,
+                                target.layer_id,
+                                pred_q,
+                                pred_weights,
+                                raw_indices.shape,
+                                num_reqs=num_reqs,
+                                fp8_dtype=FP8_DTYPE,
+                                preshuffle=preshuffle,
+                                weight_scale=target.indexer.weight_scale,
+                                slot_idx=prediction.mailbox_slot + 1,
+                                stage_in_graph=True,
+                            )
+                    if not skip_compressor:
+                        self.forward_indexer_compressor(
+                            x=x,
+                            forward_batch=forward_batch,
+                            layer_id=c4_indexer.layer_id,
+                            compressor=c4_indexer.compressor,
+                        )
+                    cpu_indexer.write_topk_in_graph(
+                        raw_indices,
+                        prediction=prediction,
+                        is_last_csa=(target_ref is None or target_ref() is None),
+                    )
+            else:
+                if prediction is None:
+                    cpu_indexer.stage_query(
+                        q_indexer,
+                        weights,
+                        token_to_kv_pool,
+                        c4_indexer.layer_id,
+                        forward_batch.req_pool_indices.numel(),
+                        raw_indices.shape,
+                    )
+                stage_with_topk = graph_mode != "baseline"
+
+                def predict_next():
+                    target = target_ref()
+                    pred_q, pred_weights = target.predict_index_query(x, positions)
+                    return cpu_indexer.predict(
+                        forward_batch,
+                        target.layer_id,
+                        pred_q,
+                        pred_weights,
+                        token_to_kv_pool,
+                        raw_indices.shape,
+                        fp8_dtype=FP8_DTYPE,
+                        preshuffle=preshuffle,
+                        weight_scale=target.indexer.weight_scale,
+                        stage_with_topk=stage_with_topk,
+                    )
+
+                # The next projection only needs this CSA's input. Schedule it
+                # before this layer's writer to share the host callback and keep
+                # the AllGather in the consumer graph.
+                next_query = predict_next() if stage_with_topk else None
+                if graph_mode == "split":
+                    # Control for segmentation cost with identical work on each
+                    # side of the boundary and the same CPU callback schedule.
+                    break_graph()
+                if not skip_compressor:
+                    self.forward_indexer_compressor(
+                        x=x,
+                        forward_batch=forward_batch,
+                        layer_id=c4_indexer.layer_id,
+                        compressor=c4_indexer.compressor,
+                    )
+                cpu_indexer.write_topk(
+                    raw_indices,
                     fp8_dtype=FP8_DTYPE,
-                    preshuffle=aiter_can_use_preshuffle_paged_mqa(),
-                    weight_scale=target.indexer.weight_scale,
-                    stage_with_topk=stage_with_topk,
+                    preshuffle=preshuffle,
+                    weight_scale=c4_indexer.weight_scale,
+                    prediction=prediction,
+                    next_query=next_query,
                 )
-
-            # The next projection only needs this CSA's input. Schedule it
-            # before this layer's writer to share the host callback and keep
-            # the AllGather in the consumer graph.
-            next_query = predict_next() if stage_with_topk else None
-            if graph_mode == "split":
-                # Control for segmentation cost with identical work on each
-                # side of the boundary and the same CPU callback schedule.
-                break_graph()
-            if not skip_compressor:
-                self.forward_indexer_compressor(
-                    x=x,
-                    forward_batch=forward_batch,
-                    layer_id=c4_indexer.layer_id,
-                    compressor=c4_indexer.compressor,
-                )
-            cpu_indexer.write_topk(
-                raw_indices,
-                fp8_dtype=FP8_DTYPE,
-                preshuffle=aiter_can_use_preshuffle_paged_mqa(),
-                weight_scale=c4_indexer.weight_scale,
-                prediction=prediction,
-                next_query=next_query,
-            )
-            if target_ref is not None and not stage_with_topk:
-                predict_next()
+                if target_ref is not None and not stage_with_topk:
+                    predict_next()
         else:
             try:
                 self._score_c4_indexer_on_device(

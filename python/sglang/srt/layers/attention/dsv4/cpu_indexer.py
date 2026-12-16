@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import atexit
 import logging
 import os
+import threading
 import weakref
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -11,7 +13,7 @@ from dataclasses import dataclass
 from functools import cache, partial
 from pathlib import Path
 from time import perf_counter_ns
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 
@@ -20,6 +22,10 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsv4.row_shard import RowShard
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
+    get_breakable_capture_recorder,
+)
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
+    get_current_stream,
 )
 from sglang.srt.model_executor.runner_utils.c4_timing import current_c4_sample
 from sglang.srt.model_executor.step_span_utils import detailed_annotations_enabled
@@ -90,6 +96,8 @@ class IndexPrediction:
     query: _CPUIndexQuery | None = None
     history: Future[Callable[[], torch.Tensor]] | None = None
     score_at_target: Callable[[], Callable[[], torch.Tensor]] | None = None
+    mailbox_slot: int | None = None
+    d2h_done: torch.Event | None = None
 
     @staticmethod
     def take(batch, layer_id: int) -> IndexPrediction | None:
@@ -235,11 +243,26 @@ class CPUDecodeIndexer:
             local_ranks,
             self.row_shard.world if self.row_shard else 1,
         )
+        self._lengths_cpu: torch.Tensor | None = None
+        self._write_locs_cpu: torch.Tensor | None = None
+        self._in_graph_ws: _C4MailboxWorkspace | None = None
+        self._in_graph_pool: Any = None
 
     def _shard_for(self, rows: int) -> RowShard | None:
         # A single query has no row-level parallelism. Decide from the static
         # output shape so every rank takes the same path during graph capture.
         return self.row_shard if rows > 1 else None
+
+    @staticmethod
+    def can_use_in_graph(pool: Any, layer_id: int) -> bool:
+        if hasattr(pool, "get_index_k_with_scale_buffer"):
+            return pool.get_index_k_with_scale_buffer(layer_id) is not None
+        if hasattr(pool, "get_local_buffer"):
+            return pool.get_local_buffer(layer_id) is not None
+        if hasattr(pool, "get_host_index_k_buffers"):
+            payload, split_scales = pool.get_host_index_k_buffers(layer_id)
+            return split_scales is None and payload.is_pinned()
+        return False
 
     @eager_on_graph
     @profile_method("c4_index.prepare_metadata", nvtx_enabled=NVTX_FORWARD_ENABLED)
@@ -253,14 +276,39 @@ class CPUDecodeIndexer:
         if self._sample is not None:
             self._sample.prepare_start.record()
             started = perf_counter_ns()
-        self.lengths = compressed_seq_lens.reshape(-1).tolist()
+        if compressed_seq_lens.device.type == "cpu":
+            lengths_cpu = compressed_seq_lens.reshape(-1)
+            write_locs_cpu = (
+                write_locs.to(device="cpu")
+                if write_locs is not None and write_locs.device.type != "cpu"
+                else write_locs
+            )
+        else:
+            len_flat = compressed_seq_lens.reshape(-1)
+            lengths_cpu = torch.empty(
+                len_flat.shape, dtype=len_flat.dtype, device="cpu", pin_memory=True
+            )
+            lengths_cpu.copy_(len_flat, non_blocking=True)
+            if write_locs is None:
+                write_locs_cpu = None
+            elif write_locs.device.type == "cpu":
+                write_locs_cpu = write_locs
+            else:
+                wl_flat = write_locs.reshape(-1)
+                write_locs_cpu = torch.empty(
+                    wl_flat.shape, dtype=wl_flat.dtype, device="cpu", pin_memory=True
+                )
+                write_locs_cpu.copy_(wl_flat, non_blocking=True)
+        self.lengths = lengths_cpu.tolist()
+        self._lengths_cpu = lengths_cpu
+        self._write_locs_cpu = write_locs_cpu
         pages = -(-max(self.lengths, default=0) // self.page_size)
         self.page_table = page_table[:, :pages].to(device="cpu", dtype=torch.int32)
         self.stable_lengths = [0] * len(self.lengths)
-        if pages and write_locs is not None:
+        if pages and write_locs_cpu is not None:
             # A page may appear in several requests. Exclude every physical
             # destination of this step, including the compressor's dummy slot.
-            writing_pages = write_locs.to(device="cpu") // self.page_size
+            writing_pages = write_locs_cpu // self.page_size
             busy = torch.isin(self.page_table, writing_pages)
             columns = torch.arange(pages, device="cpu", dtype=torch.int32)
             first_busy = torch.where(busy, columns, pages).amin(dim=1).tolist()
@@ -272,7 +320,74 @@ class CPUDecodeIndexer:
             self._sample.prepare_ms = (perf_counter_ns() - started) * 1e-6
             self._sample.ready.record()
 
-    @eager_on_graph
+    def _ensure_in_graph_workspace(
+        self,
+        q: IndexerQuery,
+        weights: torch.Tensor,
+        pool: DeepSeekV4TokenToKVPool | GLMIndexKeyCache,
+        out_shape: tuple[int, int],
+        in_graph_chain: tuple[tuple[int, float, bool], ...],
+        fp8_dtype: torch.dtype,
+        preshuffle: bool,
+    ) -> None:
+        rows = slice(0, out_shape[0])
+        local_rows = out_shape[0]
+        shard = self._shard_for(out_shape[0])
+        if shard is not None:
+            rows = shard.local_rows(out_shape[0])
+            local_rows = shard.rows_per_rank(out_shape[0])
+        self.row_slice = rows
+        self._in_graph_pool = pool
+        fp4 = isinstance(q, tuple)
+        heads = q[0].size(1) if fp4 else q.size(1)
+        w_dtype = (
+            weights.dtype
+            if weights.dtype in (torch.float32, torch.bfloat16, torch.float16)
+            else torch.float32
+        )
+        self._in_graph_ws = _get_mailbox_workspace(
+            device=weights.device,
+            pool=pool,
+            page_size=self.page_size,
+            global_rows=out_shape[0],
+            local_rows=local_rows,
+            topk=out_shape[1],
+            heads=heads,
+            fp4=fp4,
+            w_dtype=w_dtype,
+            chain=in_graph_chain,
+            fp8_dtype=fp8_dtype,
+            preshuffle=preshuffle,
+            use_amx=self.use_amx,
+        )
+
+    def _stage_query_on_capture(
+        self,
+        q: IndexerQuery,
+        weights: torch.Tensor,
+        pool: DeepSeekV4TokenToKVPool | GLMIndexKeyCache,
+        layer_id: int,
+        num_reqs: int,
+        out_shape: tuple[int, int],
+        prediction: IndexPrediction | None = None,
+        *,
+        in_graph_chain: tuple[tuple[int, float, bool], ...] | None = None,
+        fp8_dtype: torch.dtype = torch.float8_e4m3fn,
+        preshuffle: bool = False,
+    ) -> None:
+        del layer_id, num_reqs, prediction
+        if in_graph_chain:
+            self._ensure_in_graph_workspace(
+                q,
+                weights,
+                pool,
+                out_shape,
+                in_graph_chain,
+                fp8_dtype,
+                preshuffle,
+            )
+
+    @eager_on_graph(on_capture=_stage_query_on_capture)
     @profile_method("c4_index.stage_query", nvtx_enabled=NVTX_FORWARD_ENABLED)
     def stage_query(
         self,
@@ -283,7 +398,21 @@ class CPUDecodeIndexer:
         num_reqs: int,
         out_shape: tuple[int, int],
         prediction: IndexPrediction | None = None,
+        *,
+        in_graph_chain: tuple[tuple[int, float, bool], ...] | None = None,
+        fp8_dtype: torch.dtype = torch.float8_e4m3fn,
+        preshuffle: bool = False,
     ) -> None:
+        if in_graph_chain and self._in_graph_ws is None:
+            self._ensure_in_graph_workspace(
+                q,
+                weights,
+                pool,
+                out_shape,
+                in_graph_chain,
+                fp8_dtype,
+                preshuffle,
+            )
         # The layer-load wait from the pool must precede the query-ready event
         # so the CPU can safely read historical pages as soon as Q arrives.
         rows = slice(0, out_shape[0])
@@ -364,6 +493,51 @@ class CPUDecodeIndexer:
         batch.index_prediction = prediction
         return stage_args if stage_with_topk else None
 
+    def predict_in_graph(
+        self,
+        batch,
+        layer_id: int,
+        q: IndexerQuery,
+        weights: torch.Tensor,
+        out_shape: tuple[int, int],
+        *,
+        num_reqs: int,
+        fp8_dtype: torch.dtype,
+        preshuffle: bool,
+        weight_scale: float,
+        slot_idx: int,
+        stage_in_graph: bool,
+    ) -> tuple[IndexerQuery, torch.Tensor, int] | None:
+        ws = self._in_graph_ws
+        assert ws is not None, (
+            "in_graph workspace not initialized before predict_in_graph"
+        )
+        prediction = IndexPrediction(
+            layer_id,
+            (q, weights),
+            fp8_dtype,
+            preshuffle,
+            weight_scale,
+            mailbox_slot=slot_idx,
+        )
+        if stage_in_graph:
+            rows = slice(0, out_shape[0])
+            shard = self._shard_for(out_shape[0])
+            if shard is not None:
+                rows = shard.local_rows(out_shape[0])
+            prediction.d2h_done = ws.stage_query_d2h(
+                slot_idx,
+                q,
+                weights,
+                rows,
+                record_stream=(get_breakable_capture_recorder() is None),
+                emit_event=True,
+            )
+            batch.index_prediction = prediction
+            return None
+        batch.index_prediction = prediction
+        return (q, weights, int(num_reqs))
+
     def write_topk(
         self,
         out: torch.Tensor,
@@ -373,6 +547,7 @@ class CPUDecodeIndexer:
         weight_scale: float,
         prediction: IndexPrediction | None = None,
         next_query: _QueryStage | None = None,
+        in_graph_stage0: tuple[IndexerQuery, torch.Tensor, int] | None = None,
     ) -> None:
         shard = self._shard_for(out.size(0))
         local = (
@@ -387,6 +562,7 @@ class CPUDecodeIndexer:
             weight_scale=weight_scale,
             prediction=prediction,
             next_query=next_query,
+            in_graph_stage0=in_graph_stage0,
         )
         if prediction is not None:
             prediction.operands = None
@@ -394,6 +570,64 @@ class CPUDecodeIndexer:
             # All ranks, including padding-only ranks, issue this collective
             # in the GPU segment that consumes the host TopK.
             shard.gather_into(out, local)
+
+    def write_topk_in_graph(
+        self,
+        out: torch.Tensor,
+        *,
+        prediction: IndexPrediction,
+        is_last_csa: bool,
+    ) -> None:
+        from sglang.kernels.ops.attention.dsv4.c4_tail_merge import (
+            c4_wait_and_tail_merge,
+        )
+
+        ws = self._in_graph_ws
+        assert ws is not None and prediction.mailbox_slot is not None
+        assert prediction.operands is not None
+        slot_idx = prediction.mailbox_slot
+        q, weights = prediction.operands
+        main_stream = get_current_stream(out.device)
+        if prediction.d2h_done is not None:
+            main_stream.wait_event(prediction.d2h_done)
+            prediction.d2h_done = None
+        if is_last_csa and slot_idx > 0:
+            main_stream.wait_stream(_query_copy_stream(out.device))
+
+        shard = self._shard_for(out.size(0))
+        if shard is None:
+            local = out
+            q_local = q
+            w_local = weights
+        else:
+            rows = shard.local_rows(out.size(0))
+            local = out.new_empty((shard.rows_per_rank(out.size(0)), out.size(1)))
+            q_local = (q[0][rows], q[1][rows]) if isinstance(q, tuple) else q[rows]
+            w_local = weights[rows]
+
+        c4_wait_and_tail_merge(
+            step_ctrl=ws.step_ctrl_dev,
+            mailbox_sync=ws.mailbox_sync_dev,
+            hist_indices=ws.hist_indices_dev[slot_idx],
+            hist_scores=ws.hist_scores_dev[slot_idx],
+            dirty_meta=ws.dirty_meta_dev,
+            q=q_local,
+            weights=w_local,
+            kv_payload=ws.kv_payload_dev[slot_idx],
+            out_indices=local,
+            slot_idx=slot_idx,
+            page_size=self.page_size,
+            fp8_dtype=prediction.fp8_dtype,
+            preshuffle=prediction.preshuffle,
+            weight_scale=ws.effective_weight_scale[slot_idx],
+            num_init_tokens=self.num_init_tokens,
+            num_local_tokens=self.num_local_tokens,
+        )
+        prediction.operands = None
+        if shard is not None:
+            shard.gather_into(out, local)
+        if is_last_csa and get_breakable_capture_recorder() is None:
+            ws.record_step_done(main_stream)
 
     @eager_on_graph
     @profile_method("c4_index.local_topk", nvtx_enabled=NVTX_FORWARD_ENABLED)
@@ -406,6 +640,7 @@ class CPUDecodeIndexer:
         weight_scale: float,
         prediction: IndexPrediction | None = None,
         next_query: _QueryStage | None = None,
+        in_graph_stage0: tuple[IndexerQuery, torch.Tensor, int] | None = None,
     ) -> None:
         if prediction is None:
             pending, self.pending = self.pending, None
@@ -421,7 +656,9 @@ class CPUDecodeIndexer:
             writes_done = timing.writer
             self._sample.used.append(timing)
             timing.data["predicted"] = prediction is not None
-            timing.data["staged_next"] = next_query is not None
+            timing.data["staged_next"] = (
+                next_query is not None or in_graph_stage0 is not None
+            )
             timing.data["threads"] = self.num_threads
             started = perf_counter_ns()
         elif pending.rows and out.device.type != "cpu":
@@ -435,7 +672,31 @@ class CPUDecodeIndexer:
         # Publish this replay's writer before joining the scoring worker. It
         # can now score a full row as soon as the actual key writes are visible.
         pending.publish_writes(writes_done)
-        if next_query is not None:
+        ws_step: tuple[_C4MailboxWorkspace, int, torch.Tensor] | None = None
+        if in_graph_stage0 is not None:
+            s0_q, s0_w, s0_num_reqs = in_graph_stage0
+            ws = self._in_graph_ws
+            assert ws is not None and self._lengths_cpu is not None
+            step_seq, has_scored, pt_local = ws.prepare_step(
+                page_table_cpu=self.page_table,
+                lengths_cpu=self._lengths_cpu,
+                write_locs_cpu=self._write_locs_cpu,
+                page_size=self.page_size,
+                row_slice=self.row_slice,
+                num_reqs=s0_num_reqs,
+                sample_active=timing is not None,
+            )
+            if has_scored:
+                ws.stage_query_d2h(
+                    0,
+                    s0_q,
+                    s0_w,
+                    self.row_slice,
+                    record_stream=True,
+                    emit_event=False,
+                )
+            ws_step = (ws, step_seq, pt_local)
+        elif next_query is not None:
             # Copy on the side stream while the host scores the current layer.
             # Publish this layer's writer before any next-layer transfer fence.
             self.stage_query.run_eager(*next_query)
@@ -481,6 +742,32 @@ class CPUDecodeIndexer:
             out.copy_(indices, non_blocking=True)
             if timing is not None:
                 timing.copied.record()
+        if ws_step is not None:
+            ws, step_seq, pt_local = ws_step
+            if timing is not None:
+                from sglang.kernels.ops.attention.dsv4.c4_tail_merge import (
+                    c4_record_step_timer,
+                )
+
+                c4_record_step_timer(ws.step_ctrl_dev, 4)
+                self._sample.in_graph_reader = partial(
+                    ws.collect_timing, step_seq, self.num_threads
+                )
+            pool = self._in_graph_pool
+            if pool is not None and hasattr(pool, "wait_layer_transfer"):
+                for lid in ws.layer_ids:
+                    pool.wait_layer_transfer(lid)
+            ws.kick(
+                step_seq,
+                pt_local,
+                num_threads=self.num_threads,
+                use_amx=self.use_amx,
+                use_avx512_topk=self.use_avx512_topk,
+                use_batch=self.use_batch,
+                num_init_tokens=self.num_init_tokens,
+                num_local_tokens=self.num_local_tokens,
+                record_timing=timing is not None,
+            )
 
 
 @cache
@@ -890,3 +1177,481 @@ def cpu_index_topk(
         stable_lengths=lengths,
         num_threads=num_threads,
     )
+
+
+_MAILBOX_LOCK = threading.Lock()
+_MAILBOX_WORKERS: dict[tuple[int, int], Any] = {}
+_MAILBOX_WORKSPACES: dict[tuple[Any, ...], _C4MailboxWorkspace] = {}
+
+
+def _close_mailbox_workers() -> None:
+    with _MAILBOX_LOCK:
+        workers = list(_MAILBOX_WORKERS.values())
+        _MAILBOX_WORKERS.clear()
+        _MAILBOX_WORKSPACES.clear()
+    for worker in workers:
+        try:
+            worker.close()
+        except Exception:
+            pass
+
+
+atexit.register(_close_mailbox_workers)
+
+
+def _select_mailbox_kernel(use_amx: bool, heads: int) -> ModuleType:
+    if use_amx:
+        backend = _amx_backend(heads)
+        if backend.kernel is not None:
+            return backend.kernel
+    return _cpu_kernel(amx=False)
+
+
+def _shared_mailbox_worker(device_index: int, kernel_mod: ModuleType) -> Any:
+    key = (device_index, id(kernel_mod))
+    with _MAILBOX_LOCK:
+        worker = _MAILBOX_WORKERS.get(key)
+        if worker is None:
+            worker = kernel_mod.C4MailboxWorker()
+            _MAILBOX_WORKERS[key] = worker
+        return worker
+
+
+def _device_index_k_payload(
+    pool: Any, layer_id: int, device: torch.device
+) -> torch.Tensor:
+    if hasattr(pool, "get_index_k_with_scale_buffer"):
+        buf = pool.get_index_k_with_scale_buffer(layer_id)
+        if buf is not None:
+            return buf.view(torch.uint8)
+    if hasattr(pool, "get_local_buffer"):
+        buf = pool.get_local_buffer(layer_id)
+        if buf is not None:
+            return buf.view(torch.uint8)
+    from sglang.srt.mem_cache.pool_host.common import _resolve_device_accessible_ptr_fn
+    from sglang.srt.utils.cuda_vmm_utils import tensor_from_pointer
+
+    host_payload, split_scales = pool.get_host_index_k_buffers(layer_id)
+    assert split_scales is None, "in_graph C4 tail-merge requires fused index-K layout"
+    assert host_payload.is_pinned(), "in_graph C4 tail-merge requires pinned index-K"
+    index = device.index
+    if index is None:
+        index = torch.cuda.current_device()
+    resolve = _resolve_device_accessible_ptr_fn()
+    ptr = (
+        resolve(host_payload, index) if resolve is not None else host_payload.data_ptr()
+    )
+    view = tensor_from_pointer(
+        ptr,
+        host_payload.nbytes,
+        shape=tuple(host_payload.shape),
+        dtype=host_payload.dtype,
+        device_id=index,
+        device_type=device.type,
+    ).view(torch.uint8)
+    view._host_owner = host_payload  # type: ignore[attr-defined]
+    return view
+
+
+class _C4MailboxWorkspace:
+    """Mapped pinned host mailboxes and C++ plan for one CUDA Graph bucket."""
+
+    def __init__(
+        self,
+        *,
+        device: torch.device,
+        pool: Any,
+        page_size: int,
+        global_rows: int,
+        local_rows: int,
+        topk: int,
+        heads: int,
+        fp4: bool,
+        w_dtype: torch.dtype,
+        chain: tuple[tuple[int, float, bool], ...],
+        fp8_dtype: torch.dtype,
+        preshuffle: bool,
+        kernel_mod: ModuleType,
+        worker: Any,
+    ):
+        from sglang.srt.mem_cache.pool_host.common import alloc_mapped_host_buffer
+
+        self.device = device
+        try:
+            self.pool_ref: Callable[[], Any] | None = weakref.ref(pool)
+        except TypeError:
+            self.pool_ref = None
+        self.kernel_mod = kernel_mod
+        self.worker = worker
+        self.num_layers = len(chain)
+        self.local_rows = local_rows
+        self.topk = topk
+        self.heads = heads
+        self.fp4 = fp4
+        self.w_dtype = w_dtype
+        self.layer_ids = tuple(lid for lid, _, _ in chain)
+        self.last_kicked_seq = 0
+        self.prev_step_done_event: torch.cuda.Event | None = None
+
+        max_dirty = max(256, global_rows * 4)
+        self.step_ctrl_host, self.step_ctrl_dev = alloc_mapped_host_buffer(
+            (8,), torch.int64, device
+        )
+        self.mailbox_sync_host, self.mailbox_sync_dev = alloc_mapped_host_buffer(
+            (self.num_layers, 16), torch.int64, device
+        )
+        self.dirty_meta_host, self.dirty_meta_dev = alloc_mapped_host_buffer(
+            (local_rows, 4 + 2 * max_dirty), torch.int32, device
+        )
+
+        self.plan = kernel_mod.C4MailboxPlan(
+            self.num_layers, local_rows, topk, heads, page_size, fp4
+        )
+        self.plan.bind_control(
+            self.step_ctrl_host, self.mailbox_sync_host, self.dirty_meta_host
+        )
+
+        self.in_q_host: list[torch.Tensor] = []
+        self.in_q_scales_host: list[torch.Tensor | None] = []
+        self.in_weights_host: list[torch.Tensor] = []
+        self.hist_indices_host: list[torch.Tensor] = []
+        self.hist_indices_dev: list[torch.Tensor] = []
+        self.hist_scores_host: list[torch.Tensor] = []
+        self.hist_scores_dev: list[torch.Tensor] = []
+        self.kv_payload_dev: list[torch.Tensor] = []
+        self.effective_weight_scale: list[float] = []
+
+        pin = device.type != "cpu"
+        q_cols = 64 if fp4 else 128
+        for slot_idx, (layer_id, weight_scale, layer_fp4) in enumerate(chain):
+            assert layer_fp4 == fp4, (
+                "mixed FP4/FP8 CSA indexers in one chain unsupported"
+            )
+            host_payload, split_scales = pool.get_host_index_k_buffers(layer_id)
+            keys_view, scales_view = index_key_views(
+                host_payload, split_scales, page_size, fp4, preshuffle
+            )
+            values = _value_table(None if fp4 else fp8_dtype)
+            in_q = torch.empty(
+                (local_rows, heads, q_cols),
+                dtype=torch.uint8,
+                device="cpu",
+                pin_memory=pin,
+            )
+            in_qs = (
+                torch.empty(
+                    (local_rows, heads, 4),
+                    dtype=torch.uint8,
+                    device="cpu",
+                    pin_memory=pin,
+                )
+                if fp4
+                else None
+            )
+            in_w = torch.empty(
+                (local_rows, heads),
+                dtype=w_dtype,
+                device="cpu",
+                pin_memory=pin,
+            )
+            h_idx_h, h_idx_d = alloc_mapped_host_buffer(
+                (local_rows, topk), torch.int32, device
+            )
+            h_val_h, h_val_d = alloc_mapped_host_buffer(
+                (local_rows, topk), torch.float32, device
+            )
+            kv_dev = _device_index_k_payload(pool, layer_id, device)
+            self.plan.configure_layer(
+                slot_idx,
+                layer_id,
+                keys_view,
+                scales_view,
+                values,
+                float(weight_scale),
+                split_scales is not None,
+                in_q,
+                in_qs,
+                in_w,
+                h_idx_h,
+                h_val_h,
+            )
+            self.in_q_host.append(in_q)
+            self.in_q_scales_host.append(in_qs)
+            self.in_weights_host.append(in_w)
+            self.hist_indices_host.append(h_idx_h)
+            self.hist_indices_dev.append(h_idx_d)
+            self.hist_scores_host.append(h_val_h)
+            self.hist_scores_dev.append(h_val_d)
+            self.kv_payload_dev.append(kv_dev)
+            self.effective_weight_scale.append(
+                float(weight_scale) if split_scales is not None else 1.0
+            )
+
+    def matches_pool(self, pool: Any) -> bool:
+        return self.pool_ref is None or self.pool_ref() is pool
+
+    def record_step_done(self, stream: torch.Stream) -> None:
+        if self.prev_step_done_event is None:
+            self.prev_step_done_event = torch.cuda.Event(enable_timing=False)
+        self.prev_step_done_event.record(stream)
+
+    def prepare_step(
+        self,
+        *,
+        page_table_cpu: torch.Tensor,
+        lengths_cpu: torch.Tensor,
+        write_locs_cpu: torch.Tensor | None,
+        page_size: int,
+        row_slice: slice,
+        num_reqs: int,
+        sample_active: bool,
+    ) -> tuple[int, bool, torch.Tensor]:
+        if self.last_kicked_seq:
+            self.worker.wait_step(self.last_kicked_seq)
+        if self.prev_step_done_event is not None:
+            self.prev_step_done_event.synchronize()
+
+        valid_limit = min(int(num_reqs), int(row_slice.stop))
+        has_scored = bool(
+            self.kernel_mod.build_dirty_meta(
+                page_table_cpu,
+                lengths_cpu,
+                write_locs_cpu,
+                page_size,
+                self.topk,
+                int(row_slice.start),
+                valid_limit,
+                self.dirty_meta_host,
+            )
+        )
+        pt_slice = page_table_cpu[row_slice]
+        cols = max(1, pt_slice.size(1))
+        if pt_slice.size(0) == self.local_rows and pt_slice.size(1) == cols:
+            pt_local = pt_slice
+        else:
+            pt_local = torch.zeros(
+                (self.local_rows, cols), dtype=torch.int32, device="cpu"
+            )
+            if pt_slice.numel() > 0:
+                pt_local[: pt_slice.size(0), : pt_slice.size(1)].copy_(pt_slice)
+
+        step_seq = int(self.worker.allocate_step_seq())
+        self.step_ctrl_host[0] = step_seq
+        self.step_ctrl_host[1] = 1 if sample_active else 0
+        self.step_ctrl_host[2] = 1 if has_scored else 0
+        self.step_ctrl_host[3] = 0
+        return step_seq, has_scored, pt_local
+
+    def stage_query_d2h(
+        self,
+        slot_idx: int,
+        q: IndexerQuery,
+        weights: torch.Tensor,
+        row_slice: slice,
+        *,
+        record_stream: bool,
+        emit_event: bool,
+    ) -> torch.Event | None:
+        from sglang.kernels.ops.attention.dsv4.c4_tail_merge import (
+            c4_publish_q_ready,
+            c4_record_q_begin,
+        )
+
+        device_module = torch.get_device_module(self.device)
+        copy_stream = _query_copy_stream(self.device)
+        copy_stream.wait_stream(get_current_stream(self.device))
+        valid_rows = max(0, int(row_slice.stop) - int(row_slice.start))
+        with (
+            forward_nvtx_range("c4_index.submit_query_mailbox"),
+            device_module.stream(copy_stream),
+        ):
+            c4_record_q_begin(self.step_ctrl_dev, self.mailbox_sync_dev, slot_idx)
+            if valid_rows > 0:
+                if self.fp4:
+                    assert isinstance(q, tuple)
+                    q_p, q_s = q
+                    self.in_q_host[slot_idx][:valid_rows].copy_(
+                        q_p[row_slice].view(torch.uint8), non_blocking=True
+                    )
+                    qs_dst = self.in_q_scales_host[slot_idx]
+                    assert qs_dst is not None
+                    qs_dst[:valid_rows].copy_(
+                        q_s[row_slice]
+                        .contiguous()
+                        .view(torch.uint8)
+                        .reshape(valid_rows, self.heads, 4),
+                        non_blocking=True,
+                    )
+                    if record_stream:
+                        q_p.record_stream(copy_stream)
+                        q_s.record_stream(copy_stream)
+                else:
+                    assert isinstance(q, torch.Tensor)
+                    self.in_q_host[slot_idx][:valid_rows].copy_(
+                        q[row_slice].view(torch.uint8), non_blocking=True
+                    )
+                    if record_stream:
+                        q.record_stream(copy_stream)
+                w_sub = weights[row_slice].reshape(valid_rows, self.heads)
+                if w_sub.dtype != self.w_dtype:
+                    w_sub = w_sub.to(self.w_dtype)
+                self.in_weights_host[slot_idx][:valid_rows].copy_(
+                    w_sub, non_blocking=True
+                )
+                if record_stream:
+                    weights.record_stream(copy_stream)
+            c4_publish_q_ready(self.step_ctrl_dev, self.mailbox_sync_dev, slot_idx)
+            return copy_stream.record_event() if emit_event else None
+
+    def kick(
+        self,
+        step_seq: int,
+        page_table_local: torch.Tensor,
+        *,
+        num_threads: int,
+        use_amx: bool,
+        use_avx512_topk: bool,
+        use_batch: bool,
+        num_init_tokens: int,
+        num_local_tokens: int,
+        record_timing: bool,
+    ) -> None:
+        self.worker.kick_plan(
+            self.plan,
+            step_seq,
+            page_table_local,
+            num_threads,
+            use_amx,
+            use_avx512_topk,
+            use_batch,
+            num_init_tokens,
+            num_local_tokens,
+            record_timing,
+        )
+        self.last_kicked_seq = step_seq
+
+    def collect_timing(
+        self,
+        step_seq: int,
+        num_threads: int,
+        l0_copied_event: torch.cuda.Event,
+        probe_end_event: torch.cuda.Event,
+    ) -> tuple[list[dict[str, Any]], float]:
+        self.worker.wait_step(step_seq)
+        host_stats = self.plan.layer_stats()
+        mask64 = (1 << 64) - 1
+        l0_copied_ns = int(self.step_ctrl_host[4].item()) & mask64
+        prev_done_ns = l0_copied_ns
+        out_layers: list[dict[str, Any]] = []
+        for p in range(self.num_layers):
+            sync_row = self.mailbox_sync_host[p]
+            q_begin_ns = int(sync_row[1].item()) & mask64
+            q_end_ns = int(sync_row[2].item()) & mask64
+            wait_enter_ns = int(sync_row[9].item()) & mask64
+            wait_exit_ns = int(sync_row[10].item()) & mask64
+            merge_done_ns = int(sync_row[11].item()) & mask64
+
+            preceding_ms = (
+                ((wait_enter_ns - prev_done_ns) & mask64) * 1e-6
+                if prev_done_ns and wait_enter_ns >= prev_done_ns
+                else 0.0
+            )
+            gap_ms = (
+                ((wait_exit_ns - wait_enter_ns) & mask64) * 1e-6
+                if wait_exit_ns >= wait_enter_ns
+                else 0.0
+            )
+            h2d_ms = (
+                ((merge_done_ns - wait_exit_ns) & mask64) * 1e-6
+                if merge_done_ns >= wait_exit_ns
+                else 0.0
+            )
+            has_rows = host_stats[p]["rows"] > 0
+            d2h_ms = (
+                ((q_end_ns - q_begin_ns) & mask64) * 1e-6
+                if has_rows and q_begin_ns and q_end_ns >= q_begin_ns
+                else 0.0
+            )
+            entry = dict(host_stats[p])
+            entry.update(
+                predicted=True,
+                staged_next=(p < self.num_layers - 1),
+                threads=num_threads,
+                next_stage_ms=0.0,
+                preceding_ms=preceding_ms,
+                gap_ms=gap_ms,
+                h2d_ms=h2d_ms,
+                d2h_ms=d2h_ms,
+            )
+            out_layers.append(entry)
+            prev_done_ns = merge_done_ns
+
+        total_after_l0_ms = l0_copied_event.elapsed_time(probe_end_event)
+        seg2_csa_ms = (
+            ((prev_done_ns - l0_copied_ns) & mask64) * 1e-6
+            if l0_copied_ns and prev_done_ns >= l0_copied_ns
+            else 0.0
+        )
+        tail_ms = max(0.0, total_after_l0_ms - seg2_csa_ms)
+        return out_layers, tail_ms
+
+
+def _get_mailbox_workspace(
+    *,
+    device: torch.device,
+    pool: Any,
+    page_size: int,
+    global_rows: int,
+    local_rows: int,
+    topk: int,
+    heads: int,
+    fp4: bool,
+    w_dtype: torch.dtype,
+    chain: tuple[tuple[int, float, bool], ...],
+    fp8_dtype: torch.dtype,
+    preshuffle: bool,
+    use_amx: bool,
+) -> _C4MailboxWorkspace:
+    dev = torch.device(device)
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    dev = torch.device("cuda", dev_idx)
+    kernel_mod = _select_mailbox_kernel(use_amx, heads)
+    worker = _shared_mailbox_worker(dev_idx, kernel_mod)
+    key = (
+        dev_idx,
+        id(pool),
+        page_size,
+        global_rows,
+        local_rows,
+        topk,
+        heads,
+        fp4,
+        w_dtype,
+        chain,
+        fp8_dtype,
+        preshuffle,
+        id(kernel_mod),
+    )
+    with _MAILBOX_LOCK:
+        ws = _MAILBOX_WORKSPACES.get(key)
+        if ws is not None and ws.matches_pool(pool):
+            return ws
+    ws = _C4MailboxWorkspace(
+        device=dev,
+        pool=pool,
+        page_size=page_size,
+        global_rows=global_rows,
+        local_rows=local_rows,
+        topk=topk,
+        heads=heads,
+        fp4=fp4,
+        w_dtype=w_dtype,
+        chain=chain,
+        fp8_dtype=fp8_dtype,
+        preshuffle=preshuffle,
+        kernel_mod=kernel_mod,
+        worker=worker,
+    )
+    with _MAILBOX_LOCK:
+        _MAILBOX_WORKSPACES[key] = ws
+    return ws
