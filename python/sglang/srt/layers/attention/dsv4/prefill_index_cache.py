@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from functools import cache
 from itertools import accumulate
 from typing import TYPE_CHECKING
@@ -9,13 +10,16 @@ from typing import TYPE_CHECKING
 import torch
 
 from sglang.kernels.ops.kvcache.dsv4_index_k_cache import copy_packed_index_rows
+from sglang.srt.layers.attention.dsv4.decode_index_cache import _make_transfer_stream
 from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
+    from sglang.srt.layers.attention.dsv4.decode_index_cache import DecodeIndexCache
     from sglang.srt.managers.schedule_batch import Req
 
 Buffers = tuple[torch.Tensor, ...]
 Layer = tuple[int, int]  # (worker KV pool identity, model layer ID)
+PREFILL_PREFETCH_WINDOW = 2
 
 
 class PrefillIndexCache:
@@ -52,6 +56,13 @@ def request_index_caches(
 @cache
 def _backup_stream(device: torch.device):
     return torch.get_device_module(device).Stream(device=device)
+
+
+@cache
+def _prefetch_stream(device: torch.device):
+    module = torch.get_device_module(device)
+    with torch.accelerator.device_index(device.index):
+        return _make_transfer_stream(module, device)
 
 
 def _record_stream(buffers: Buffers) -> None:
@@ -92,12 +103,17 @@ class PrefillIndexBatch:
         finals: list[bool],
         compress_ratio: int = 4,
         per_request_table: bool = False,
+        decode_index: DecodeIndexCache | None = None,
     ):
         self.page_size = page_size
         self.caches = caches
         self.finals = finals
+        self.decode_index = decode_index
+        self._invalidated_decode = False
         self.active_layers: dict[Layer, Buffers] = {}
         self.backups = {}
+        self._prefetch_queue: deque[tuple[Layer, Buffers]] = deque()
+        self._prefetched_buffers: dict[Layer, tuple[Buffers, object]] = {}
         self.ends = [length // compress_ratio for length in seq_lens]
         prefixes = [
             end - extend for end, extend in zip(seq_lens, extend_lens, strict=True)
@@ -156,8 +172,47 @@ class PrefillIndexBatch:
             0,
         )
 
-    def begin_layer(self, layer: Layer, host: Buffers) -> Buffers:
-        """Reuse or grow the previous HBM copy before appending this chunk."""
+    def _needs_host_restore(self, layer: Layer) -> bool:
+        return any(
+            prefix > 0
+            and ((prior := owner.layers.get(layer)) is None or prior[0] != prefix)
+            for owner, prefix in zip(self.caches, self.prefixes)
+        )
+
+    def prime_layers(self, layer_hosts: list[tuple[Layer, Buffers]]) -> None:
+        """Prefetch up to two CSA layers' host prefixes asynchronously on an H2D stream."""
+        if not layer_hosts or not any(
+            self._needs_host_restore(layer) for layer, _ in layer_hosts
+        ):
+            return
+        device = self.out_loc.device
+        module = torch.get_device_module(device)
+        stream = _prefetch_stream(device)
+        stream.wait_stream(module.current_stream(device))
+        if device.type != "cpu":
+            self.host_pages.record_stream(stream)
+        self._prefetch_queue = deque(layer_hosts)
+        self._advance_prefetch()
+
+    def _advance_prefetch(self) -> None:
+        if not self._prefetch_queue:
+            return
+        device = self.out_loc.device
+        module = torch.get_device_module(device)
+        stream = _prefetch_stream(device)
+        while (
+            self._prefetch_queue
+            and len(self._prefetched_buffers) < PREFILL_PREFETCH_WINDOW
+        ):
+            layer, host = self._prefetch_queue.popleft()
+            if layer in self._prefetched_buffers or layer in self.active_layers:
+                continue
+            with module.stream(stream):
+                buffers = self._stage_layer(layer, host)
+                ready = stream.record_event()
+            self._prefetched_buffers[layer] = (buffers, ready)
+
+    def _stage_layer(self, layer: Layer, host: Buffers) -> Buffers:
         previous = [owner.layers.pop(layer, None) for owner in self.caches]
         single = len(previous) == 1
         reuse = previous[0] if single else None
@@ -194,7 +249,27 @@ class PrefillIndexBatch:
                         pages,
                         out=dst[start : start + n].view(torch.uint8),
                     )
+        return buffers
+
+    def begin_layer(self, layer: Layer, host: Buffers) -> Buffers:
+        """Reuse or grow the previous HBM copy before appending this chunk."""
+        prefetched = self._prefetched_buffers.pop(layer, None)
+        if prefetched is not None:
+            buffers, ready = prefetched
+            if ready is not None:
+                device = self.out_loc.device
+                torch.get_device_module(device).current_stream(device).wait_event(ready)
+            _record_stream(buffers)
+        else:
+            if self._prefetch_queue:
+                self._prefetch_queue = deque(
+                    (queued_layer, queued_host)
+                    for queued_layer, queued_host in self._prefetch_queue
+                    if queued_layer != layer
+                )
+            buffers = self._stage_layer(layer, host)
         self.active_layers[layer] = buffers
+        self._advance_prefetch()
         return buffers
 
     def publish(
@@ -214,6 +289,9 @@ class PrefillIndexBatch:
             )
 
         if self.has_new_keys:
+            if self.decode_index is not None and not self._invalidated_decode:
+                self.decode_index.invalidate_c4_slots(self.host_out_loc)
+                self._invalidated_decode = True
             device = self.out_loc.device
             if device.type == "cpu":
                 copy_new_keys()

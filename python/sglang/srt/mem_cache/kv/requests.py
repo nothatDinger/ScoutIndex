@@ -20,7 +20,7 @@ from __future__ import annotations
 import enum
 import logging
 import os
-from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, List, Optional, Sequence, Tuple
 
 import msgspec
 import torch
@@ -101,11 +101,204 @@ class RowUnits(msgspec.Struct, frozen=True, kw_only=True):
     free: Callable[[torch.Tensor], None]
 
 
+class IndexPageMirror:
+    """Non-blocking pinned CPU mirror of page-aligned physical page IDs.
+
+    Decode allocations cross a 256-token full page boundary three decode steps
+    before the first 4-token C4 group on that page becomes visible to the CSA
+    indexer, so asynchronous 4-byte boundary copies complete well before the
+    CPU DMA planner reads them.
+    """
+
+    def __init__(self, req_to_token: torch.Tensor, full_page_size: int) -> None:
+        assert full_page_size > 0
+        self.req_to_token = req_to_token
+        self.full_page_size = full_page_size
+        rows, width = req_to_token.shape
+        self.max_pages = (width + full_page_size - 1) // full_page_size
+        is_cuda = req_to_token.device.type == "cuda"
+        self.host_pages = torch.zeros(
+            (rows, self.max_pages),
+            dtype=torch.int32,
+            device="cpu",
+            pin_memory=is_cuda,
+        )
+        self._device_module = (
+            torch.get_device_module(req_to_token.device)
+            if req_to_token.device.type != "cpu"
+            else None
+        )
+        self._ready_event = (
+            self._device_module.Event() if self._device_module is not None else None
+        )
+        self._pending_updates: List[
+            Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[object]]
+        ] = []
+        self.dirty = False
+        self.refresh_all()
+
+    def _record_ready(self) -> None:
+        if self._ready_event is not None:
+            self._ready_event.record(
+                self._device_module.current_stream(self.req_to_token.device)
+            )
+
+    def refresh_all(self) -> None:
+        self._pending_updates.clear()
+        pages = torch.div(
+            self.req_to_token[:, :: self.full_page_size],
+            self.full_page_size,
+            rounding_mode="floor",
+        ).to(torch.int32)
+        self.host_pages.copy_(pages, non_blocking=True)
+        self._record_ready()
+        self.dirty = False
+
+    def mark_dirty(self) -> None:
+        self.dirty = True
+        self._pending_updates.clear()
+
+    def sync_slice(self, row: int, start: int, stop: int) -> None:
+        if self.dirty or stop <= start:
+            return
+        p0 = max(0, start) // self.full_page_size
+        p1 = min(
+            self.max_pages,
+            (max(0, stop) + self.full_page_size - 1) // self.full_page_size,
+        )
+        if p1 <= p0:
+            return
+        pages = torch.div(
+            self.req_to_token[
+                row,
+                p0 * self.full_page_size : p1
+                * self.full_page_size : self.full_page_size,
+            ],
+            self.full_page_size,
+            rounding_mode="floor",
+        ).to(torch.int32)
+        self.host_pages[row, p0:p1].copy_(pages, non_blocking=True)
+        self._record_ready()
+
+    def sync_rows(self, rows_cpu: torch.Tensor, seq_lens_cpu: torch.Tensor) -> None:
+        if self.dirty:
+            return
+        if (
+            rows_cpu.device.type != "cpu"
+            or seq_lens_cpu.device.type != "cpu"
+            or rows_cpu.numel() == 0
+        ):
+            self.mark_dirty()
+            return
+        updated = False
+        for row, slen in zip(rows_cpu.tolist(), seq_lens_cpu.tolist()):
+            p1 = min(
+                self.max_pages,
+                (max(0, int(slen)) + self.full_page_size - 1) // self.full_page_size,
+            )
+            if p1 <= 0:
+                continue
+            pages = torch.div(
+                self.req_to_token[
+                    int(row), : p1 * self.full_page_size : self.full_page_size
+                ],
+                self.full_page_size,
+                rounding_mode="floor",
+            ).to(torch.int32)
+            self.host_pages[int(row), :p1].copy_(pages, non_blocking=True)
+            updated = True
+        if updated:
+            self._record_ready()
+
+    def sync_decode_append(
+        self,
+        values: torch.Tensor,
+        rows_cpu: Optional[torch.Tensor],
+        locs_cpu: Optional[torch.Tensor],
+    ) -> None:
+        if self.dirty:
+            return
+        if (
+            rows_cpu is None
+            or locs_cpu is None
+            or rows_cpu.device.type != "cpu"
+            or locs_cpu.device.type != "cpu"
+            or values.numel() != rows_cpu.numel()
+            or locs_cpu.numel() != rows_cpu.numel()
+        ):
+            self.mark_dirty()
+            return
+        if rows_cpu.numel() == 0:
+            return
+        crossing = (locs_cpu % self.full_page_size) == 0
+        if not bool(crossing.any()):
+            return
+        idx = torch.nonzero(crossing, as_tuple=False).squeeze(-1)
+        c_rows = rows_cpu[idx].to(torch.int64)
+        c_pages = torch.div(
+            locs_cpu[idx], self.full_page_size, rounding_mode="floor"
+        ).to(torch.int64)
+        valid = (c_pages >= 0) & (c_pages < self.max_pages)
+        if not bool(valid.all()):
+            idx = idx[valid]
+            c_rows = c_rows[valid]
+            c_pages = c_pages[valid]
+            if idx.numel() == 0:
+                return
+        if values.device.type == "cpu":
+            self.host_pages[c_rows, c_pages] = torch.div(
+                values[idx], self.full_page_size, rounding_mode="floor"
+            ).to(torch.int32)
+            return
+        idx_dev = idx.to(device=values.device, non_blocking=True)
+        page_ids_dev = torch.div(
+            values.index_select(0, idx_dev),
+            self.full_page_size,
+            rounding_mode="floor",
+        ).to(torch.int32)
+        staged = torch.empty(
+            (idx.numel(),),
+            dtype=torch.int32,
+            device="cpu",
+            pin_memory=(values.device.type == "cuda"),
+        )
+        staged.copy_(page_ids_dev, non_blocking=True)
+        ev = self._device_module.Event() if self._device_module is not None else None
+        if ev is not None:
+            ev.record(self._device_module.current_stream(values.device))
+        self._pending_updates.append((c_rows, c_pages, staged, ev))
+
+    def try_resolve(
+        self, required_pages_by_row: Optional[dict[int, int]] = None
+    ) -> Optional[torch.Tensor]:
+        if self.dirty:
+            self.refresh_all()
+        if self._ready_event is not None and not self._ready_event.query():
+            return None
+        while self._pending_updates:
+            c_rows, c_pages, staged, ev = self._pending_updates[0]
+            if ev is not None and not ev.query():
+                break
+            self.host_pages[c_rows, c_pages] = staged
+            self._pending_updates.pop(0)
+        if self._pending_updates:
+            if required_pages_by_row is None:
+                return None
+            for c_rows, c_pages, _, _ in self._pending_updates:
+                for r, p in zip(c_rows.tolist(), c_pages.tolist()):
+                    if p < required_pages_by_row.get(r, 0):
+                        return None
+        return self.host_pages
+
+
 class RequestTokenMapping:
     """Track changes that can rebind physical pages of a live request."""
 
     req_to_token: torch.Tensor
     _page_mapping_revision = 0
+    _global_row_revision = 0
+    _row_revision_deltas: Optional[dict[int, int]] = None
+    _index_page_mirror: Optional[IndexPageMirror] = None
 
     @property
     def page_mapping_revision(self) -> Optional[int]:
@@ -114,17 +307,101 @@ class RequestTokenMapping:
             return self._page_mapping_revision
         return None
 
-    def invalidate_page_mapping(self) -> None:
+    def row_mapping_revision(self, row: int) -> Optional[int]:
+        if type(self).write is not RequestTokenMapping.write:
+            return None
+        deltas = self._row_revision_deltas
+        return self._global_row_revision + (
+            0 if deltas is None else deltas.get(int(row), 0)
+        )
+
+    def ensure_index_page_mirror(
+        self, full_page_size: int
+    ) -> Optional[IndexPageMirror]:
+        if type(self).write is not RequestTokenMapping.write or full_page_size <= 0:
+            return None
+        mirror = self._index_page_mirror
+        if mirror is None or mirror.full_page_size != full_page_size:
+            mirror = IndexPageMirror(self.req_to_token, full_page_size)
+            self._index_page_mirror = mirror
+        return mirror
+
+    def invalidate_page_mapping(
+        self, *, keep_mirror: bool = False, rows: Optional[Sequence[int]] = None
+    ) -> None:
         self._page_mapping_revision += 1
+        if rows is None:
+            self._global_row_revision += 1
+            if self._row_revision_deltas is not None:
+                self._row_revision_deltas.clear()
+        else:
+            deltas = self._row_revision_deltas
+            if deltas is None:
+                deltas = self._row_revision_deltas = {}
+            for r in rows:
+                ri = int(r)
+                deltas[ri] = deltas.get(ri, 0) + 1
+        if not keep_mirror and self._index_page_mirror is not None:
+            self._index_page_mirror.mark_dirty()
+
+    def sync_rows_to_page_mirror(
+        self, rows_cpu: torch.Tensor, seq_lens_cpu: torch.Tensor
+    ) -> None:
+        if self._index_page_mirror is not None:
+            self._index_page_mirror.sync_rows(rows_cpu, seq_lens_cpu)
 
     def write(self, indices, values) -> None:
         self.req_to_token[indices] = values
+        if (
+            isinstance(indices, tuple)
+            and len(indices) == 2
+            and isinstance(indices[1], slice)
+            and (indices[1].step is None or indices[1].step == 1)
+        ):
+            row_idx, col_slice = indices
+            if isinstance(row_idx, torch.Tensor):
+                if row_idx.device.type == "cpu" and row_idx.numel() == 1:
+                    row_idx = int(row_idx.item())
+                else:
+                    row_idx = None
+            if isinstance(row_idx, int):
+                self.invalidate_page_mapping(keep_mirror=True, rows=(row_idx,))
+                mirror = self._index_page_mirror
+                if mirror is not None:
+                    start = 0 if col_slice.start is None else int(col_slice.start)
+                    stop = (
+                        self.req_to_token.shape[1]
+                        if col_slice.stop is None
+                        else int(col_slice.stop)
+                    )
+                    mirror.sync_slice(row_idx, start, stop)
+                return
         self.invalidate_page_mapping()
 
-    def append_decode_locations(self, indices, values) -> None:
+    def append_decode_locations(
+        self,
+        indices,
+        values,
+        *,
+        rows_cpu: Optional[torch.Tensor] = None,
+        locs_cpu: Optional[torch.Tensor] = None,
+    ) -> None:
         # The decode allocator only writes the next token. Visible prefix page
         # addresses stay valid; a newly visible page is tracked by its length.
         self.req_to_token[indices] = values
+        mirror = self._index_page_mirror
+        if mirror is not None:
+            if (
+                rows_cpu is None
+                and locs_cpu is None
+                and isinstance(indices, tuple)
+                and len(indices) == 2
+                and torch.is_tensor(indices[0])
+                and torch.is_tensor(indices[1])
+                and indices[0].device.type == indices[1].device.type == "cpu"
+            ):
+                rows_cpu, locs_cpu = indices
+            mirror.sync_decode_append(values, rows_cpu, locs_cpu)
 
 
 class RequestTable(RequestTokenMapping):

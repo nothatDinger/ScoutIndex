@@ -155,6 +155,75 @@ class TestRequestTable(CustomTestCase):
         ]
         self.assertEqual(row.tolist(), [4, 9])
 
+    def test_index_page_mirror_tracks_prefill_decode_and_per_row_revisions(self):
+        for table in (
+            RequestTable(
+                size=4,
+                pre_alloc_size=0,
+                row_width=32,
+                state_sub_pool=None,
+                tracking=None,
+                device="cpu",
+                enable_memory_saver=False,
+            ),
+            ReqToTokenPool(4, 32, "cpu", False),
+        ):
+            with self.subTest(table=type(table).__name__):
+                mirror = table.ensure_index_page_mirror(full_page_size=8)
+                self.assertIsNotNone(mirror)
+                rev1 = table.row_mapping_revision(1)
+                rev2 = table.row_mapping_revision(2)
+
+                # Writing row 1 updates mirror page IDs and bumps only row 1's revision.
+                table.write(
+                    (1, slice(0, 8)),
+                    torch.arange(24, 32, dtype=torch.int32),
+                )
+                self.assertGreater(table.row_mapping_revision(1), rev1)
+                self.assertEqual(table.row_mapping_revision(2), rev2)
+                resolved = mirror.try_resolve({1: 1})
+                self.assertEqual(int(resolved[1, 0]), 3)
+
+                # Decode boundary append at token offset 8 (page 1) updates mirror
+                # without bumping row_mapping_revision.
+                rev1_after_prefill = table.row_mapping_revision(1)
+                table.append_decode_locations(
+                    (torch.tensor([1]), torch.tensor([8])),
+                    torch.tensor([40], dtype=torch.int32),
+                    rows_cpu=torch.tensor([1]),
+                    locs_cpu=torch.tensor([8]),
+                )
+                self.assertEqual(table.row_mapping_revision(1), rev1_after_prefill)
+                self.assertEqual(table.req_to_token[1, 8].item(), 40)
+                self.assertEqual(mirror.try_resolve({1: 2})[1, :2].tolist(), [3, 5])
+
+                # Simulate an in-flight async D2H event on page 2 (token offset 16):
+                # lookahead steps needing only 2 pages resolve without blocking, while
+                # steps needing page 2 wait until the event signals ready.
+                pending_ev = SimpleNamespace(
+                    ready=False, query=lambda: pending_ev.ready
+                )
+                mirror._pending_updates.append(
+                    (
+                        torch.tensor([1]),
+                        torch.tensor([2]),
+                        torch.tensor([6], dtype=torch.int32),
+                        pending_ev,
+                    )
+                )
+                self.assertIsNotNone(mirror.try_resolve({1: 2}))
+                self.assertIsNone(mirror.try_resolve({1: 3}))
+                pending_ev.ready = True
+                self.assertEqual(mirror.try_resolve({1: 3})[1, :3].tolist(), [3, 5, 6])
+
+                # Full invalidation bumps every row's revision and marks mirror dirty.
+                rev2_before = table.row_mapping_revision(2)
+                table.req_to_token[2, 0] = 56
+                table.invalidate_page_mapping()
+                self.assertTrue(mirror.dirty)
+                self.assertGreater(table.row_mapping_revision(2), rev2_before)
+                self.assertEqual(int(mirror.try_resolve({2: 1})[2, 0]), 7)
+
 
 if __name__ == "__main__":
     unittest.main()

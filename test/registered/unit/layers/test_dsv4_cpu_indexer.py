@@ -1366,6 +1366,215 @@ class TestC4CPUIndexer(unittest.TestCase):
             )
             self.assertEqual(pool.decode_index.missing_count.item(), 0)
 
+    def test_dma_cpu_mirror_eliminates_replan_fallback_and_prefetches_early(self):
+        from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+
+        hosts = [
+            (torch.arange(12 * 16, dtype=torch.uint8).reshape(12, 16) + i * 17)
+            for i in range(5)
+        ]
+        # Idle LayerDoneCounter (consumer_index = -1) must not trigger wait_layer_transfer
+        # or disable CPU-mirrored DMA planning and warm-page retention.
+        pool = SimpleNamespace(
+            sources_by_ratio={4: list(range(5))},
+            layer_transfer_counter=SimpleNamespace(consumer_index=-1),
+            wait_layer_transfer=Mock(),
+        )
+        req_pool = ReqToTokenPool(
+            size=4, row_width=768, device="cpu", enable_memory_saver=False
+        )
+        req_pool.alloc_rows(3)  # allocates rows 1, 2, 3 with generation 1
+        # Row 1: page 3 (0..256); Row 2: page 7 (0..256)
+        req_pool.write(
+            (1, slice(0, 256)),
+            torch.arange(3 * 256, 4 * 256, dtype=torch.int32),
+        )
+        req_pool.write(
+            (2, slice(0, 256)),
+            torch.arange(7 * 256, 8 * 256, dtype=torch.int32),
+        )
+
+        copies: list[tuple[int, list[list[int]]]] = []
+
+        def copy_ranges(src, dst, ranges):
+            layer_idx = next(i for i, h in enumerate(hosts) if h is src)
+            runs = ranges.tolist()
+            copies.append((layer_idx, runs))
+            for first, end in runs:
+                dst[first:end].copy_(src[first:end])
+
+        with (
+            patch.object(
+                decode_index_dma,
+                "_dma_module",
+                return_value=SimpleNamespace(copy_index_page_ranges=copy_ranges),
+            ),
+            envs.SGLANG_DSV4_HISPARSE_DECODE_TP_SHARD.override(False),
+        ):
+            cache = decode_index_dma.DMADecodeIndexCache(
+                [(h,) for h in hosts], 64, hosts
+            )
+            cache._load_pages = Mock(side_effect=AssertionError("unexpected SM gather"))
+            cache.plan_ready = Mock()
+            cache.plan_ready.query.return_value = False
+
+            def run_decode(row_list, len_list):
+                rows_cpu = torch.tensor(row_list, dtype=torch.int64)
+                lens_cpu = torch.tensor(len_list, dtype=torch.int64)
+                row_owners = tuple(
+                    (r, int(req_pool.req_generation[r].item())) for r in row_list
+                )
+                fb = SimpleNamespace(
+                    forward_mode=ForwardMode.DECODE,
+                    c4_index_decode_owners=frozenset(row_owners),
+                    c4_index_decode_row_owners=row_owners,
+                    tbo_split_seq_index=None,
+                    tbo_parent_token_range=None,
+                    spec_info=None,
+                    req_pool_indices_cpu=rows_cpu,
+                    seq_lens_cpu=lens_cpu,
+                )
+                copies.clear()
+                cache.prepare_batch(fb, pool=pool, req_to_token_pool=req_pool)
+                # Early pre-graph DMA prefetch already staged layer 0 and layer 1!
+                self.assertTrue(cache._step_prefetched_early)
+                early_count = len(copies)
+                self.assertGreaterEqual(early_count, 1)
+                page_table = (req_pool.req_to_token[rows_cpu, ::256] // 256).to(
+                    torch.int32
+                )
+                cache.start_step(
+                    pool, page_table, lens_cpu, lengths_in_full_tokens=True
+                )
+                # start_step is a no-op after early prefetch.
+                self.assertEqual(len(copies), early_count)
+                cache.begin_model_forward()
+                for layer, host in enumerate(hosts):
+                    (slot,) = cache.acquire(layer)
+                    for r_idx, length in zip(row_list, len_list):
+                        n_pages = (length // 4 + 63) // 64
+                        vis_pages = (
+                            req_pool.req_to_token[r_idx, : n_pages * 256 : 256] // 256
+                        ).long()
+                        torch.testing.assert_close(slot[vis_pages], host[vis_pages])
+                    cache.release(pool, layer)
+                    cache.finish_layer(layer)
+                cache.finish_model_forward()
+                return list(copies)
+
+            # 1. Cold step for rows [1, 2] at 256 tokens (pages 3 and 7).
+            step1 = run_decode([1, 2], [256, 256])
+            self.assertEqual(
+                step1[0], (0, [[3, 4], [7, 8]])
+            )  # layer 0 loaded on cold step
+            # Odd depth (5 layers): tail_layer == 4 loads layer 0 directly into slot 0.
+            self.assertEqual(step1[-1], (0, [[3, 4], [7, 8]]))
+
+            # 2. Row 1 crosses 256-token boundary at token 257 (allocates page 9),
+            # then reaches 260 tokens (page 9 becomes visible to C4). Zero fallback!
+            req_pool.append_decode_locations(
+                (torch.tensor([1]), torch.tensor([256])),
+                torch.tensor([9 * 256], dtype=torch.int32),
+                rows_cpu=torch.tensor([1]),
+                locs_cpu=torch.tensor([256]),
+            )
+            step2 = run_decode([1, 2], [260, 257])
+            # Pages 3 and 7 stayed warm in slot 0; layer 0 copies ONLY new page 9!
+            self.assertEqual(step2[0], (0, [[9, 10]]))
+
+            # 3. Intervening prefill on row 3 (page 5) writes row 3 without invalidating
+            # continuing rows 1 and 2's warm pages (3, 7, 9).
+            req_pool.write(
+                (3, slice(0, 256)),
+                torch.arange(5 * 256, 6 * 256, dtype=torch.int32),
+            )
+            prefill_fb = SimpleNamespace(
+                forward_mode=ForwardMode.EXTEND,
+                out_cache_loc=torch.arange(5 * 256, 6 * 256, dtype=torch.int64),
+                req_pool_indices_cpu=torch.tensor([3]),
+                seq_lens_cpu=torch.tensor([256]),
+                extend_seq_lens_cpu=torch.tensor([256]),
+            )
+            cache.prepare_batch(prefill_fb, pool=pool, req_to_token_pool=req_pool)
+
+            # 4. Row 3 joins rows 1 and 2 in decode: layer 0 copies ONLY row 3's page 5!
+            step4 = run_decode([1, 2, 3], [261, 258, 256])
+            self.assertEqual(step4[0], (0, [[5, 6]]))
+
+            # 5. Row 2 finishes; rows [1, 3] continue with zero layer-0 missing copies!
+            step5 = run_decode([1, 3], [262, 257])
+            self.assertEqual(step5[0][0], 1)  # layer 0 skipped completely!
+
+            # 6. In-place prefix rewrite of continuing row 1 reloads updated host bytes.
+            hosts[0][3].fill_(222)
+            req_pool.write(
+                (1, slice(0, 256)),
+                torch.arange(3 * 256, 4 * 256, dtype=torch.int32),
+            )
+            step6 = run_decode([1, 3], [263, 258])
+            self.assertEqual(step6[0][0], 0)
+            self.assertTrue(cache.slots[0][0][3].eq(222).all())
+
+            cache._load_pages.assert_not_called()
+            cache.plan_ready.record.assert_not_called()
+            pool.wait_layer_transfer.assert_not_called()
+
+    def test_high_priority_transfer_stream_and_deferred_model_forward_join(self):
+        from sglang.srt.layers.attention.dsv4.decode_index_cache import (
+            _make_transfer_stream,
+        )
+
+        # 1. Verify high-priority stream selection when priority_range exposes < 0.
+        created_kwargs = []
+
+        class FakeStream:
+            @staticmethod
+            def priority_range():
+                return (0, -2)
+
+            def __init__(self, **kwargs):
+                created_kwargs.append(kwargs)
+
+        fake_mod = SimpleNamespace(Stream=FakeStream)
+        _make_transfer_stream(fake_mod, torch.device("cuda"))
+        self.assertEqual(created_kwargs, [{"priority": -2}])
+
+        # 2. Verify begin_model_forward / finish_model_forward defers transfer stream join
+        # past finish_layer(last_layer) until finish_model_forward().
+        hosts = [(torch.zeros((4, 16), dtype=torch.uint8),) for _ in range(3)]
+        pool = SimpleNamespace(
+            sources_by_ratio={4: [0, 1, 2]}, wait_layer_transfer=Mock()
+        )
+        with (
+            patch.object(
+                copy_kernel,
+                "_collect_index_pages",
+                InterpretedFunction(copy_kernel._collect_index_pages.fn),
+            ),
+            patch.object(
+                copy_kernel,
+                "_load_index_pages",
+                InterpretedFunction(copy_kernel._load_index_pages.fn),
+            ),
+        ):
+            cache = DecodeIndexCache(hosts, 64)
+            table = torch.tensor([[1]], dtype=torch.int32)
+            lengths = torch.tensor([8], dtype=torch.int32)
+            with patch.object(
+                cache, "_join_transfer_stream", wraps=cache._join_transfer_stream
+            ) as join_mock:
+                cache.prepare_forward(frozenset({(1, 1)}))
+                cache.begin_model_forward()
+                cache.start_step(pool, table, lengths, lengths_in_full_tokens=True)
+                for layer in range(3):
+                    cache.acquire(layer)
+                    cache.release(pool, layer)
+                    cache.finish_layer(layer)
+                # Must NOT join inside finish_layer(2) when deferred to model forward end!
+                join_mock.assert_not_called()
+                cache.finish_model_forward()
+                join_mock.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -605,6 +605,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     hisparse_prefill_caches: Optional[List[PrefillIndexCache]] = None
     # Snapshot of live (request slot, allocation generation) pairs for CSA decode.
     c4_index_decode_owners: Optional[frozenset[tuple[int, int]]] = None
+    c4_index_decode_row_owners: Optional[tuple[tuple[int, int], ...]] = None
     # For LoRA
     lora_ids: Optional[List[str]] = None
     # For dumper: request IDs for cross-step sequence tracking
@@ -1035,28 +1036,23 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             )
 
         pool = getattr(model_runner, "token_to_kv_pool", None)
+        offload_c4_indexer = getattr(pool, "offload_c4_indexer", False) is True
         c4_index_decode_owners = None
-        if (
-            getattr(pool, "offload_c4_indexer", False) is True
-            and batch.forward_mode.is_decode()
-            and beam is None
-            and (batch.spec_algorithm is None or batch.spec_algorithm.is_none())
-        ):
+        c4_index_decode_row_owners = None
+        if offload_c4_indexer and batch.forward_mode.is_decode() and beam is None:
             # Snapshot on CPU while the live ScheduleBatch owns these rows.
             rows = batch.req_pool_indices_cpu
             generations = getattr(batch.req_to_token_pool, "req_generation", None)
             if rows is not None and generations is not None:
-                c4_index_decode_owners = frozenset(
+                c4_index_decode_row_owners = tuple(
                     zip(rows.tolist(), generations[rows].tolist(), strict=True)
                 )
+                c4_index_decode_owners = frozenset(c4_index_decode_row_owners)
         hisparse_prefill_caches = None
         if (
             extend_is_final_cpu is not None
             and batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
-            and (
-                getattr(pool, "offload_c4_indexer", False) is True
-                or getattr(pool, "offload_index_k", False) is True
-            )
+            and (offload_c4_indexer or getattr(pool, "offload_index_k", False) is True)
         ):
             from sglang.srt.layers.attention.dsv4.prefill_index_cache import (
                 request_index_caches,
@@ -1093,6 +1089,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             req_pool_indices_cpu=(
                 getattr(batch, "req_pool_indices_cpu", None)
                 if batch.forward_mode.is_extend_without_speculative()
+                or offload_c4_indexer
                 or c4_index_decode_owners is not None
                 else None
             ),
@@ -1137,6 +1134,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             extend_is_final_cpu=extend_is_final_cpu,
             hisparse_prefill_caches=hisparse_prefill_caches,
             c4_index_decode_owners=c4_index_decode_owners,
+            c4_index_decode_row_owners=c4_index_decode_row_owners,
             spec_algorithm=batch.spec_algorithm,
             capture_hidden_mode=capture_hidden_mode,
             return_hidden_states_before_norm=return_hidden_states_before_norm,

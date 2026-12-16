@@ -37,6 +37,9 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
 from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged_mqa
 from sglang.srt.layers.attention.dsv4.compressor import Compressor
+from sglang.srt.layers.attention.dsv4.decode_index_cache import (
+    has_active_layer_transfer,
+)
 from sglang.srt.layers.attention.dsv4.metadata import (
     HiSparseIndexShard,
     NonPagedIndexerPlan,
@@ -1058,6 +1061,8 @@ class C4IndexerBackendMixin:
             forward_batch.hisparse_prefill_caches = caches
         n = len(caches)
         finals = getattr(forward_batch, "extend_is_final_cpu", None) or [True] * n
+        pool = self.token_to_kv_pool
+        c4_pool = getattr(pool, "c4_indexer_kv_pool", None)
         metadata.prefill_index = PrefillIndexBatch(
             req_to_token=self.req_to_token,
             req_pool_indices=req_pool_indices,
@@ -1070,7 +1075,44 @@ class C4IndexerBackendMixin:
             query_index=query_index,
             caches=caches,
             finals=finals[:n],
+            decode_index=getattr(c4_pool, "decode_index", None),
         )
+        c4_sources = getattr(pool, "sources_by_ratio", {}).get(4)
+        if (
+            c4_pool is not None
+            and c4_sources
+            and any(metadata.prefill_index.prefixes)
+            and not has_active_layer_transfer(pool)
+        ):
+            layer_mapping = pool.layer_mapping
+            if getattr(c4_pool, "uses_aiter_fp4_layout", False):
+                layer_hosts = [
+                    (
+                        (id(pool), layer_id),
+                        (
+                            c4_pool.get_index_k_fp4_payload_buffer(
+                                layer_mapping[layer_id].compress_layer_id
+                            ),
+                            c4_pool.get_index_k_fp4_scale_buffer(
+                                layer_mapping[layer_id].compress_layer_id
+                            ),
+                        ),
+                    )
+                    for layer_id in c4_sources
+                ]
+            else:
+                layer_hosts = [
+                    (
+                        (id(pool), layer_id),
+                        (
+                            c4_pool.get_index_k_with_scale_buffer(
+                                layer_mapping[layer_id].compress_layer_id
+                            ),
+                        ),
+                    )
+                    for layer_id in c4_sources
+                ]
+            metadata.prefill_index.prime_layers(layer_hosts)
 
     def _hisparse_prefill_shard(
         self,
