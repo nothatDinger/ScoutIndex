@@ -276,34 +276,64 @@ class CPUDecodeIndexer:
         if self._sample is not None:
             self._sample.prepare_start.record()
             started = perf_counter_ns()
+        sync_device: torch.device | None = None
         if compressed_seq_lens.device.type == "cpu":
             lengths_cpu = compressed_seq_lens.reshape(-1)
-            write_locs_cpu = (
-                write_locs.to(device="cpu")
-                if write_locs is not None and write_locs.device.type != "cpu"
-                else write_locs
-            )
         else:
+            sync_device = compressed_seq_lens.device
             len_flat = compressed_seq_lens.reshape(-1)
             lengths_cpu = torch.empty(
                 len_flat.shape, dtype=len_flat.dtype, device="cpu", pin_memory=True
             )
             lengths_cpu.copy_(len_flat, non_blocking=True)
-            if write_locs is None:
-                write_locs_cpu = None
-            elif write_locs.device.type == "cpu":
-                write_locs_cpu = write_locs
-            else:
-                wl_flat = write_locs.reshape(-1)
-                write_locs_cpu = torch.empty(
-                    wl_flat.shape, dtype=wl_flat.dtype, device="cpu", pin_memory=True
-                )
-                write_locs_cpu.copy_(wl_flat, non_blocking=True)
+
+        if write_locs is None:
+            write_locs_cpu = None
+        elif write_locs.device.type == "cpu":
+            write_locs_cpu = write_locs.reshape(-1)
+        else:
+            if sync_device is None:
+                sync_device = write_locs.device
+            wl_flat = write_locs.reshape(-1)
+            write_locs_cpu = torch.empty(
+                wl_flat.shape, dtype=wl_flat.dtype, device="cpu", pin_memory=True
+            )
+            write_locs_cpu.copy_(wl_flat, non_blocking=True)
+
+        pt_eager_cpu: torch.Tensor | None = None
+        if page_table.device.type != "cpu" and page_table.size(1) <= 1024:
+            if sync_device is None:
+                sync_device = page_table.device
+            pt_src = (
+                page_table
+                if page_table.dtype == torch.int32
+                else page_table.to(dtype=torch.int32)
+            )
+            pt_eager_cpu = torch.empty(
+                pt_src.shape, dtype=torch.int32, device="cpu", pin_memory=True
+            )
+            pt_eager_cpu.copy_(pt_src, non_blocking=True)
+
+        if sync_device is not None:
+            torch.get_device_module(sync_device).current_stream(
+                sync_device
+            ).synchronize()
+
         self.lengths = lengths_cpu.tolist()
         self._lengths_cpu = lengths_cpu
         self._write_locs_cpu = write_locs_cpu
         pages = -(-max(self.lengths, default=0) // self.page_size)
-        self.page_table = page_table[:, :pages].to(device="cpu", dtype=torch.int32)
+        if pt_eager_cpu is not None:
+            self.page_table = pt_eager_cpu[:, :pages]
+        else:
+            self.page_table = page_table[:, :pages].to(device="cpu", dtype=torch.int32)
+        if pages > self.page_table.size(1):
+            raise RuntimeError(
+                f"CPUDecodeIndexer.prepare: max compressed_seq_len="
+                f"{max(self.lengths, default=0)} requires {pages} pages "
+                f"(page_size={self.page_size}), but page_table has shape "
+                f"{tuple(page_table.shape)}"
+            )
         self.stable_lengths = [0] * len(self.lengths)
         if pages and write_locs_cpu is not None:
             # A page may appear in several requests. Exclude every physical
@@ -591,7 +621,7 @@ class CPUDecodeIndexer:
         if prediction.d2h_done is not None:
             main_stream.wait_event(prediction.d2h_done)
             prediction.d2h_done = None
-        if is_last_csa and slot_idx > 0:
+        if is_last_csa:
             main_stream.wait_stream(_query_copy_stream(out.device))
 
         shard = self._shard_for(out.size(0))
@@ -1406,8 +1436,7 @@ class _C4MailboxWorkspace:
         num_reqs: int,
         sample_active: bool,
     ) -> tuple[int, bool, torch.Tensor]:
-        if self.last_kicked_seq:
-            self.worker.wait_step(self.last_kicked_seq)
+        self.worker.wait_idle()
         if self.prev_step_done_event is not None:
             self.prev_step_done_event.synchronize()
 
@@ -1426,14 +1455,9 @@ class _C4MailboxWorkspace:
         )
         pt_slice = page_table_cpu[row_slice]
         cols = max(1, pt_slice.size(1))
-        if pt_slice.size(0) == self.local_rows and pt_slice.size(1) == cols:
-            pt_local = pt_slice
-        else:
-            pt_local = torch.zeros(
-                (self.local_rows, cols), dtype=torch.int32, device="cpu"
-            )
-            if pt_slice.numel() > 0:
-                pt_local[: pt_slice.size(0), : pt_slice.size(1)].copy_(pt_slice)
+        pt_local = torch.zeros((self.local_rows, cols), dtype=torch.int32, device="cpu")
+        if pt_slice.numel() > 0:
+            pt_local[: pt_slice.size(0), : pt_slice.size(1)].copy_(pt_slice)
 
         step_seq = int(self.worker.allocate_step_seq())
         self.step_ctrl_host[0] = step_seq

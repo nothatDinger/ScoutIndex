@@ -1247,6 +1247,16 @@ public:
       throw std::runtime_error(worker_error_);
   }
 
+  void wait_idle() {
+    std::unique_lock<std::mutex> lk(mu_);
+    done_cv_.wait(lk, [&] {
+      return stopped_ || completed_step_seq_ >= pending_step_seq_ ||
+             !worker_error_.empty();
+    });
+    if (!worker_error_.empty())
+      throw std::runtime_error(worker_error_);
+  }
+
   bool amx_disabled() const {
     return __atomic_load_n(&amx_disabled_sticky_, __ATOMIC_ACQUIRE);
   }
@@ -1589,6 +1599,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            "num_local_tokens"_a, "record_timing"_a = false,
            pybind11::call_guard<pybind11::gil_scoped_release>())
       .def("wait_step", &C4MailboxWorker::wait_step, "step_seq"_a,
+           pybind11::call_guard<pybind11::gil_scoped_release>())
+      .def("wait_idle", &C4MailboxWorker::wait_idle,
            pybind11::call_guard<pybind11::gil_scoped_release>())
       .def("amx_disabled", &C4MailboxWorker::amx_disabled)
       .def("close", &C4MailboxWorker::close,

@@ -206,8 +206,9 @@ inline bool build_dirty_meta(const at::Tensor &page_table,
 
     row_dirty.clear();
     const int64_t num_pages = (length + page_size - 1) / page_size;
-    TORCH_CHECK(num_pages <= pt.size(1),
-                "build_dirty_meta: length exceeds page_table columns");
+    TORCH_CHECK(num_pages <= pt.size(1), "build_dirty_meta: length ", length,
+                " (num_pages=", num_pages, ", page_size=", page_size,
+                ") exceeds page_table columns (", pt.size(1), ") at row ", gr);
     for (int64_t p_idx = 0; p_idx < num_pages; ++p_idx) {
       const int64_t phys_page = pt[gr][p_idx];
       if (phys_page < min_write_page || phys_page > max_write_page)

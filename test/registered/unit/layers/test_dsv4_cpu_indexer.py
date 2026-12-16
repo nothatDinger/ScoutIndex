@@ -2565,6 +2565,296 @@ class TestC4CPUIndexer(unittest.TestCase):
                         self.assertEqual(layer["k_wait_ms"], 0)
                         self.assertEqual(layer["deferred"], 0)
 
+    def test_prepare_synchronizes_async_device_d2h_at_long_context(self):
+        """Regression test for async pinned D2H race in CPUDecodeIndexer.prepare.
+
+        Simulates downstream's 36,998 context / 36,864-token (9,216 C4 slots) /
+        top_k=512 / bs=32 / TP=4 workload where non_blocking=True D2H copies
+        remain zeroed in freshly allocated pinned host memory until the device
+        stream is explicitly synchronized.
+        """
+        kernel = _cpu_kernel(amx=False)
+        fake_dev = torch.device("cuda", 0)
+        pending_dma: list = []
+        sync_count = 0
+
+        class _FakeAsyncStream:
+            def synchronize(self):
+                nonlocal sync_count
+                sync_count += 1
+                callbacks = list(pending_dma)
+                pending_dma.clear()
+                for cb in callbacks:
+                    cb()
+
+        fake_stream = _FakeAsyncStream()
+        fake_dev_mod = SimpleNamespace(current_stream=lambda dev=None: fake_stream)
+
+        class _DeferredCudaTensor(torch.Tensor):
+            @staticmethod
+            def __new__(cls, cpu_backing: torch.Tensor):
+                return torch.Tensor._make_subclass(
+                    cls, cpu_backing.detach().clone(), require_grad=False
+                )
+
+            @property
+            def device(self):  # type: ignore[override]
+                return fake_dev
+
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                kwargs = {} if kwargs is None else dict(kwargs)
+                if func is torch.Tensor.copy_:
+                    dst, src = args[0], args[1]
+                    non_blocking = bool(
+                        args[2] if len(args) > 2 else kwargs.get("non_blocking", False)
+                    )
+                    raw_src = (
+                        src.as_subclass(torch.Tensor) if isinstance(src, cls) else src
+                    )
+                    if isinstance(src, cls) and not isinstance(dst, cls):
+                        if non_blocking:
+                            # Simulate zeroed cudaHostAlloc memory prior to DMA completion.
+                            dst.zero_()
+                            snap = raw_src.detach().clone()
+                            pending_dma.append(lambda d=dst, s=snap: d.copy_(s))
+                            return dst
+                        fake_stream.synchronize()
+                        dst.copy_(raw_src)
+                        return dst
+                unwrapped_args = tuple(
+                    a.as_subclass(torch.Tensor) if isinstance(a, cls) else a
+                    for a in args
+                )
+                if func is torch.Tensor.to:
+                    target_dev = kwargs.get("device")
+                    if target_dev is None and len(unwrapped_args) > 1:
+                        if isinstance(unwrapped_args[1], (str, torch.device)):
+                            target_dev = unwrapped_args[1]
+                    if target_dev is not None and str(target_dev) == "cpu":
+                        fake_stream.synchronize()
+                        return func(*unwrapped_args, **kwargs)
+                    res = func(*unwrapped_args, **kwargs)
+                    return cls(res) if isinstance(res, torch.Tensor) else res
+                res = func(*unwrapped_args, **kwargs)
+                if isinstance(res, torch.Tensor):
+                    return cls(res)
+                return res
+
+        real_empty = torch.empty
+
+        def _cpu_safe_empty(*args, **kwargs):
+            if not torch.cuda.is_available() and kwargs.get("pin_memory"):
+                kwargs = dict(kwargs, pin_memory=False)
+            return real_empty(*args, **kwargs)
+
+        bs = 32
+        tp_world = 4
+        local_rows = bs // tp_world
+        page_size = 64  # compressed_page_size = 256 // 4
+        topk = 512
+
+        # Test both <= 1024 page_table columns (145 cols for context_length=36998)
+        # and > 1024 columns (1200 cols for 307K context).
+        for total_pt_cols in (145, 1200):
+            pending_dma.clear()
+            sync_count = 0
+            # 32K prompt + 4096 output = 36,864 raw tokens -> 9,216 C4 slots (144 pages).
+            c4_lens_raw = torch.tensor(
+                [9216 - (r % 5) for r in range(bs)], dtype=torch.int32
+            )
+            pt_raw = torch.arange(1, 1 + bs * total_pt_cols, dtype=torch.int32).reshape(
+                bs, total_pt_cols
+            )
+            # Active write_loc at the last compressed slot of each request.
+            write_locs_raw = torch.tensor(
+                [
+                    int(pt_raw[r, (int(c4_lens_raw[r]) - 1) // page_size]) * page_size
+                    + ((int(c4_lens_raw[r]) - 1) % page_size)
+                    for r in range(bs)
+                ],
+                dtype=torch.int64,
+            )
+
+            indexer = CPUDecodeIndexer(page_size)
+            with (
+                patch.object(torch, "get_device_module", return_value=fake_dev_mod),
+                patch.object(torch, "empty", side_effect=_cpu_safe_empty),
+            ):
+                indexer.prepare(
+                    _DeferredCudaTensor(pt_raw),
+                    _DeferredCudaTensor(c4_lens_raw),
+                    _DeferredCudaTensor(write_locs_raw),
+                )
+
+            self.assertGreaterEqual(sync_count, 1)
+            self.assertEqual(len(pending_dma), 0)
+            self.assertEqual(indexer.lengths, c4_lens_raw.tolist())
+            self.assertEqual(indexer.page_table.shape, (bs, 144))
+            self.assertTrue(torch.equal(indexer.page_table, pt_raw[:, :144]))
+
+            # Verify all 4 TP shards build dirty_meta cleanly without column overflow.
+            for tp_rank in range(tp_world):
+                dirty_meta = torch.zeros(
+                    (local_rows, 4 + 2 * 128), dtype=torch.int32, device="cpu"
+                )
+                row_start = tp_rank * local_rows
+                has_scored = kernel.build_dirty_meta(
+                    indexer.page_table,
+                    indexer._lengths_cpu,
+                    indexer._write_locs_cpu,
+                    page_size,
+                    topk,
+                    row_start,
+                    row_start + local_rows,
+                    dirty_meta,
+                )
+                self.assertTrue(has_scored)
+                for lr in range(local_rows):
+                    gr = row_start + lr
+                    self.assertEqual(int(dirty_meta[lr, 0]), int(c4_lens_raw[gr]))
+                    self.assertEqual(int(dirty_meta[lr, 1]), 1)
+                    self.assertEqual(int(dirty_meta[lr, 4]), int(c4_lens_raw[gr]) - 1)
+                    self.assertEqual(int(dirty_meta[lr, 5]), int(write_locs_raw[gr]))
+
+    def test_mailbox_worker_bucket_switch_after_unscored_step(self):
+        """Ensure switching plans right after an unscored step cannot race on step_cfg_."""
+        kernel = _cpu_kernel(amx=False)
+        page_size = 64
+        heads = 32
+        topk = 16
+        num_pages = 8
+        values = _value_table(FP8_DTYPE)
+        g = torch.Generator(device="cpu").manual_seed(20261217)
+
+        raw_k = torch.randint(
+            0, 254, (num_pages, page_size * 128), generator=g, dtype=torch.uint8
+        )
+        raw_k = torch.where((raw_k & 0x7F) == 0x7F, raw_k - 1, raw_k)
+        raw_s = (
+            torch.rand((num_pages, page_size), generator=g, dtype=torch.float32) + 0.25
+        ).view(torch.uint8)
+        payload = torch.cat([raw_k, raw_s.reshape(num_pages, page_size * 4)], dim=1)
+        keys_view, scales_view = index_key_views(payload, None, page_size, False, False)
+
+        worker = kernel.C4MailboxWorker()
+        try:
+            # Bucket A: unscored short requests (length <= topk), where GPU skips waiting.
+            rows_a = 2
+            plan_a = kernel.C4MailboxPlan(2, rows_a, topk, heads, page_size, False)
+            ctrl_a = torch.zeros((8,), dtype=torch.int64)
+            sync_a = torch.zeros((2, 16), dtype=torch.int64)
+            dirty_a = torch.zeros((rows_a, 12), dtype=torch.int32)
+            plan_a.bind_control(ctrl_a, sync_a, dirty_a)
+            pt_a = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
+            for p in range(2):
+                plan_a.configure_layer(
+                    p,
+                    p,
+                    keys_view,
+                    scales_view,
+                    values,
+                    1.0,
+                    False,
+                    torch.zeros((rows_a, heads, 128), dtype=torch.uint8),
+                    None,
+                    torch.ones((rows_a, heads), dtype=torch.float32),
+                    torch.empty((rows_a, topk), dtype=torch.int32),
+                    torch.empty((rows_a, topk), dtype=torch.float32),
+                )
+
+            # Bucket B: scored long requests (length > topk).
+            rows_b = 3
+            plan_b = kernel.C4MailboxPlan(2, rows_b, topk, heads, page_size, False)
+            ctrl_b = torch.zeros((8,), dtype=torch.int64)
+            sync_b = torch.zeros((2, 16), dtype=torch.int64)
+            dirty_b = torch.zeros((rows_b, 12), dtype=torch.int32)
+            plan_b.bind_control(ctrl_b, sync_b, dirty_b)
+            pt_b = torch.tensor([[1, 2, 3], [2, 4, 5], [3, 6, 7]], dtype=torch.int32)
+            q_b = []
+            w_b = []
+            idx_b = []
+            val_b = []
+            for p in range(2):
+                qb = torch.randint(
+                    0, 120, (rows_b, heads, 128), generator=g, dtype=torch.uint8
+                )
+                wb = torch.rand((rows_b, heads), generator=g, dtype=torch.float32) + 0.1
+                ib = torch.empty((rows_b, topk), dtype=torch.int32)
+                vb = torch.empty((rows_b, topk), dtype=torch.float32)
+                plan_b.configure_layer(
+                    p,
+                    p,
+                    keys_view,
+                    scales_view,
+                    values,
+                    1.0,
+                    False,
+                    qb,
+                    None,
+                    wb,
+                    ib,
+                    vb,
+                )
+                q_b.append(qb)
+                w_b.append(wb)
+                idx_b.append(ib)
+                val_b.append(vb)
+
+            lens_a = torch.tensor([8, 12], dtype=torch.int32)
+            lens_b = torch.tensor([150, 160, 170], dtype=torch.int32)
+
+            for _ in range(16):
+                # Step on Bucket A (unscored): do NOT call wait_step(seq_a), mimicking
+                # GPU fast-forwarding past c4_wait_mailbox_kernel when has_scored == 0.
+                worker.wait_idle()
+                has_a = kernel.build_dirty_meta(
+                    pt_a, lens_a, None, page_size, topk, 0, rows_a, dirty_a
+                )
+                self.assertFalse(has_a)
+                seq_a = worker.allocate_step_seq()
+                ctrl_a[0] = seq_a
+                ctrl_a[2] = 0
+                worker.kick_plan(plan_a, seq_a, pt_a, 2, False, True, True, 0, 0, False)
+
+                # Immediately switch to Bucket B: wait_idle() must serialize cleanly.
+                worker.wait_idle()
+                has_b = kernel.build_dirty_meta(
+                    pt_b, lens_b, None, page_size, topk, 0, rows_b, dirty_b
+                )
+                self.assertTrue(has_b)
+                seq_b = worker.allocate_step_seq()
+                ctrl_b[0] = seq_b
+                ctrl_b[2] = 1
+                sync_b[0, 0] = seq_b
+                sync_b[1, 0] = seq_b
+                worker.kick_plan(plan_b, seq_b, pt_b, 2, False, True, True, 0, 0, False)
+                worker.wait_step(seq_b)
+                self.assertEqual(int(sync_b[0, 8]), seq_b)
+                self.assertEqual(int(sync_b[1, 8]), seq_b)
+
+            # Check exact Top-K output on Bucket B.
+            for p in range(2):
+                qf = values[q_b[p].long()]
+                for r in range(rows_b):
+                    length = int(lens_b[r])
+                    scores = kernel.fp8_scores(
+                        qf[r],
+                        w_b[p][r],
+                        keys_view,
+                        scales_view,
+                        pt_b[r],
+                        length,
+                        values,
+                        1,
+                    )
+                    ref = torch.topk(
+                        scores, topk, largest=True, sorted=True
+                    ).indices.to(torch.int32)
+                    self.assertEqual(sorted(idx_b[p][r].tolist()), sorted(ref.tolist()))
+        finally:
+            worker.close()
+
 
 if __name__ == "__main__":
     unittest.main()
