@@ -221,6 +221,54 @@ c4_wait_mailbox_kernel(const uint64_t* step_ctrl, uint64_t* mailbox_sync, int64_
   }
 }
 
+// One CTA on the prefetch stream, independent of the consumer's wait
+// counters and timestamps. Never expose stale IDs from an unscored replay.
+__global__ void c4_stage_prefetch_kernel(
+    const uint64_t* step_ctrl,
+    const uint64_t* sync,
+    const int32_t* hist_indices,
+    const int32_t* dirty_meta,
+    int64_t dirty_stride,
+    const int32_t* num_real,
+    int32_t* local_count,
+    int32_t* out,
+    int32_t row_start,
+    int32_t rows,
+    int32_t topk,
+    int32_t hot_size) {
+  using namespace device::c4_mailbox;
+  __shared__ int32_t count;
+  if (threadIdx.x == 0) {
+    count = min(rows, max(0, num_real[0] - row_start));
+    if (!ld_acquire_sys_u64(&step_ctrl[c4_mailbox_layout::kHasScoredRowsIdx])) count = 0;
+    const auto seq = ld_acquire_sys_u64(&step_ctrl[c4_mailbox_layout::kStepSeqIdx]);
+    while (count && ld_acquire_sys_u64(&sync[c4_mailbox_layout::kTopkReadyIdx]) < seq) {
+      if (ld_acquire_sys_u64(&step_ctrl[c4_mailbox_layout::kAbortFlagIdx])) {
+        count = 0;
+        break;
+      }
+      nanosleep_short();
+    }
+    local_count[0] = count;
+  }
+  __syncthreads();
+  // Read each mapped header once per row. Leave shared/interior writes
+  // to the authoritative swap after tail merge.
+  const int lane = threadIdx.x % 32;
+  for (int row = threadIdx.x / 32; row < count; row += blockDim.x / 32) {
+    const auto* meta = dirty_meta + row * dirty_stride;
+    int eligible = 0;
+    if (lane == 0) {
+      eligible = ld_cv_i32(meta) > hot_size && (ld_cv_i32(meta + 1) == 0 || ld_cv_i32(meta + 2) == 1);
+    }
+    eligible = __shfl_sync(0xffffffffu, eligible, 0);
+    for (int col = lane; col < topk; col += 32) {
+      const int64_t i = static_cast<int64_t>(row) * topk + col;
+      out[i] = eligible ? ld_cv_i32(hist_indices + i) : -1;
+    }
+  }
+}
+
 struct C4TailMergeParams {
   const uint64_t* step_ctrl;
   uint64_t* mailbox_sync;
@@ -466,6 +514,52 @@ __global__ void __launch_bounds__(256) c4_tail_merge_kernel(const __grid_constan
 }
 
 struct C4MailboxOps {
+  static void stage_prefetch(
+      const tvm::ffi::TensorView step_ctrl,
+      const tvm::ffi::TensorView mailbox_sync,
+      const tvm::ffi::TensorView hist_indices,
+      const tvm::ffi::TensorView dirty_meta,
+      const tvm::ffi::TensorView num_real,
+      const tvm::ffi::TensorView local_count,
+      const tvm::ffi::TensorView out,
+      int32_t slot_idx,
+      int32_t row_start,
+      int32_t hot_size) {
+    using namespace host;
+    auto R = SymbolicSize{"rows"};
+    auto K = SymbolicSize{"topk"};
+    auto device = SymbolicDevice{};
+    TensorMatcher({-1}).with_strides({1}).with_dtype<int64_t>().with_device<kDLGPU>(device).verify(step_ctrl);
+    TensorMatcher({-1, -1}).with_strides({-1, 1}).with_dtype<int64_t>().with_device(device).verify(mailbox_sync);
+    TensorMatcher({R, K})
+        .with_strides({K, 1})
+        .with_dtype<int32_t>()
+        .with_device(device)
+        .verify(hist_indices)
+        .verify(out);
+    TensorMatcher({R, -1}).with_strides({-1, 1}).with_dtype<int32_t>().with_device(device).verify(dirty_meta);
+    TensorMatcher({1}).with_dtype<int32_t>().with_device(device).verify(num_real).verify(local_count);
+    CHECK_HOST(step_ctrl.size(0) >= c4_mailbox_layout::kStepCtrlQwords);
+    CHECK_HOST(mailbox_sync.size(1) >= c4_mailbox_layout::kMailboxSyncQwords);
+    CHECK_HOST(dirty_meta.size(1) >= c4_mailbox_layout::kDirtyHeaderInts);
+    CHECK_HOST(slot_idx >= 0 && slot_idx < mailbox_sync.size(0));
+    CHECK_HOST(row_start >= 0 && hot_size >= K.unwrap() && K.unwrap() > 0);
+    LaunchKernel(1, 256, device.unwrap())(
+        c4_stage_prefetch_kernel,
+        static_cast<const uint64_t*>(step_ctrl.data_ptr()),
+        static_cast<const uint64_t*>(mailbox_sync.data_ptr()) + slot_idx * mailbox_sync.stride(0),
+        static_cast<const int32_t*>(hist_indices.data_ptr()),
+        static_cast<const int32_t*>(dirty_meta.data_ptr()),
+        dirty_meta.stride(0),
+        static_cast<const int32_t*>(num_real.data_ptr()),
+        static_cast<int32_t*>(local_count.data_ptr()),
+        static_cast<int32_t*>(out.data_ptr()),
+        row_start,
+        static_cast<int32_t>(R.unwrap()),
+        static_cast<int32_t>(K.unwrap()),
+        hot_size);
+  }
+
   static void
   record_q_begin(const tvm::ffi::TensorView step_ctrl, const tvm::ffi::TensorView mailbox_sync, int32_t slot_idx) {
     using namespace host;

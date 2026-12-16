@@ -50,6 +50,29 @@ The sampler uses three consecutive decode forwards of the same batch and bucket 
 
 Compare the GPU and fused decode periods before attributing any end-to-end gap to decode. A large main-stream gap together with small CPU waits points to scoring or selection finishing late. A small gap with long preceding intervals warrants a closer look at TP collectives, KV traffic and other GPU work. CPU waiting for a writer can coincide with useful GPU work.
 
+## Isolate the three in-graph optimizations
+
+Use the CPU launch settings above with `SGLANG_DSV4_CPU_INDEXER_AMX=1`, `SGLANG_DSV4_CPU_INDEXER_BATCH=1` and `SGLANG_DSV4_CPU_INDEXER_AVX512_TOPK=1` on a validated AMX machine. All three switches below default to 0. Change them before starting each server so the pool allocation and graph capture agree. Keep normal KV I/O enabled.
+
+| Run | `SGLANG_DSV4_C4_COMPACT_TAIL` | `SGLANG_DSV4_C4_FIRST_CSA_GPU` | `SGLANG_DSV4_C4_KV_PREFETCH` |
+| --- | --- | --- | --- |
+| Control | 0 | 0 | 0 |
+| P0-2 | 1 | 0 | 0 |
+| P1-1 | 0 | 1 | 0 |
+| P1-2 | 0 | 0 | 1 |
+| Combined | 1 | 1 | 1 |
+
+- **P0-2** uses the historical cutoff and its output slot for a single live key when the compressed length exceeds K and K is at least two. The score mailbox keeps its original capacity for multiple writes. Check the compact row count in the analyzer. K=512 needs two historical floats for the single-key comparison. `h2d_ms` for predicted layers includes the GPU tail merge.
+- **P1-1** keeps the first local CSA's complete Index-K and scales in GPU memory. Each rank budgets one layer, approximately 33 bytes per full token for FP8 or 17 for FP4, plus page padding. Attention KV still uses HiSparse. With 21 CSAs, expect 2 host breaks, 3 graph segments and 20 CPU predictions. The first GPU segment spans chain launch through the first GPU Top-K, including intervening work. It is already included in `preceding_ms`. Check `first_gpu_segment_ms`, the next CSA's `gap_ms`, the new cache capacity and the steady-state period. Verify retrieval quality because the GPU scorer may rank nearly equal keys differently.
+- **P1-2** warms the next CSA's attention KV on a separate stream. Stable history beyond the hot buffer can be fetched as soon as the local CPU Top-K is published. With row sharding, each rank can prefetch its own rows (8 of 32 at TP4). The final swap uses the merged, gathered Top-K and resolves the newest slot. In a CUDA trace, look for `c4_stage_prefetch_kernel` followed by a HiSparse swap overlapping the current CSA or intervening HCA. The extra cache lookup, speculative transfers and stream join can cost more than they hide. Any exposed join falls after the merge in the following `preceding_ms` or `tail_ms`. Compare `period_ms` and clean throughput.
+
+Start with TP4, BS32, 32K input, fixed generated length and continuous decode. Use the same request mix and cache warmth. For prefetch, repeat at a longer context with measurable host misses. Check final Top-K and KV values against the control before comparing timings. Run the CUDA parity and prefetch tests on the target host.
+
+```bash
+python -m pytest -q test/registered/kernels/ops/attention/test_c4_tail_merge.py
+python -m pytest -q test/registered/kernels/ops/kvcache/test_hisparse.py -k dsv4_prefetch
+```
+
 ## Compare AMX-BF16 and AVX-512 scoring
 
 This optional DeepSeek V4 CPU decode path supports 32 or 64 index heads of dimension 128. It uses 16-key AMX tiles, FP32 accumulation, ReLU and FP32 head weighting. The input layout stays paged FP8 or FP4. Each scoring call packs the query once and unpacks only the current key tiles into BF16 scratch buffers. Existing CPU Top-K selection, TP gathering, prediction and graph scheduling stay in place.

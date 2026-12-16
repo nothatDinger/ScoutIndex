@@ -98,6 +98,7 @@ class IndexPrediction:
     score_at_target: Callable[[], Callable[[], torch.Tensor]] | None = None
     mailbox_slot: int | None = None
     d2h_done: torch.Event | None = None
+    kv_prefetch_done: torch.Event | None = None
 
     @staticmethod
     def take(batch, layer_id: int) -> IndexPrediction | None:
@@ -624,6 +625,25 @@ class CPUDecodeIndexer:
             # in the GPU segment that consumes the host TopK.
             shard.gather_into(out, local)
 
+    def prefetch_next_csa(self, batch, coordinator, lengths: torch.Tensor) -> None:
+        prediction = batch.index_prediction
+        ws = self._in_graph_ws
+        assert ws is not None and prediction.mailbox_slot is not None
+        slot = prediction.mailbox_slot
+        layer = self._in_graph_pool.layer_mapping[prediction.layer_id]
+        prediction.kv_prefetch_done = coordinator.prefetch_c4_history(
+            req_pool_indices=batch.req_pool_indices,
+            compressed_seq_lens=lengths,
+            layer_id=layer.compress_layer_id,
+            rows=self.row_slice,
+            step_ctrl=ws.step_ctrl_dev,
+            mailbox_sync=ws.mailbox_sync_dev,
+            hist_indices=ws.hist_indices_dev[slot],
+            dirty_meta=ws.dirty_meta_dev,
+            slot_idx=slot,
+            q_ready=prediction.d2h_done,
+        )
+
     def write_topk_in_graph(
         self,
         out: torch.Tensor,
@@ -679,6 +699,11 @@ class CPUDecodeIndexer:
         prediction.operands = None
         if shard is not None:
             shard.gather_into(out, local)
+        # Join this layer only, after the final IDs are known. The side
+        # stream may already be working on a different layer's LRU and KV.
+        if prediction.kv_prefetch_done is not None:
+            main_stream.wait_event(prediction.kv_prefetch_done)
+            prediction.kv_prefetch_done = None
         if is_last_csa and get_breakable_capture_recorder() is None:
             ws.record_step_done(main_stream)
 

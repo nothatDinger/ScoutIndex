@@ -14,7 +14,7 @@ from typing import (
 
 import torch
 
-from sglang.srt.utils import get_device_module, is_hip, is_xpu
+from sglang.srt.utils import get_device_module, is_cuda, is_hip, is_xpu
 
 if is_xpu():
     from sgl_kernel import (
@@ -765,6 +765,26 @@ class HiSparseCoordinator:
             max_num_req_slots=max_num_req_slots,
         )
 
+        self.c4_prefetch_stream = None
+        if (
+            self.is_dsv4_hisparse
+            and envs.SGLANG_DSV4_C4_KV_PREFETCH.get()
+            and is_cuda()
+            and not _is_hip
+            and not self.skip_io
+            and not self.enable_prefetch
+            and getattr(kvcache, "offload_c4_indexer", False)
+            and envs.SGLANG_INDEX_LAYER_AHEAD.get()
+            and envs.SGLANG_DSV4_C4_INDEX_GRAPH_MODE.get() == "in_graph"
+            and envs.SGLANG_DEBUG_INDEX_AHEAD_SCORING.get() in ("auto", "target_main")
+        ):
+            # Only this stream uses these buffers, reused in submission order.
+            # Never alias the current layer's Top-K or attention slot table.
+            self.c4_prefetch_stream = device_module.Stream(device=device)
+            self._c4_prefetch_ids = torch.empty_like(self.raw_indices_buffer)
+            self._c4_prefetch_locs = torch.empty_like(self.raw_indices_buffer)
+            self._c4_prefetch_count = torch.empty_like(self.num_real_reqs)
+
     def _init_shared_index_prefetch(
         self,
         shared_index_layers: Optional[List[bool]],
@@ -1401,6 +1421,8 @@ class HiSparseCoordinator:
         top_k_result: torch.Tensor,
         layer_id: int,
         record_plan: bool = False,
+        *,
+        prefetch: bool = False,
     ) -> torch.Tensor:
         """Run the full plan+IO swap-in kernel for one layer; return its slot table.
 
@@ -1429,7 +1451,12 @@ class HiSparseCoordinator:
         if top_k_result.ndim != 2:
             raise ValueError("HiSparse top-k must be two- or three-dimensional.")
 
-        top_k_indices = self.top_k_device_locs_buffer[:num_reqs, : self.top_k]
+        if prefetch:
+            top_k_indices = self._c4_prefetch_locs[:num_reqs]
+            real_count = self._c4_prefetch_count
+        else:
+            top_k_indices = self.top_k_device_locs_buffer[:num_reqs, : self.top_k]
+            real_count = self.num_real_reqs
         swap_in_fn = (
             load_cache_to_device_buffer_dsv4_mla
             if self.is_dsv4_hisparse
@@ -1452,7 +1479,7 @@ class HiSparseCoordinator:
             hot_buffer_size=self.device_buffer_size,
             page_size=1,
             block_size=self.swap_in_block_size,
-            num_real_reqs=self.num_real_reqs,
+            num_real_reqs=real_count,
             **skip_io_kwargs,
             **plan,
         )
@@ -1513,6 +1540,67 @@ class HiSparseCoordinator:
             is_dsv4_layout=self.is_dsv4_hisparse,
             skip_io=self.skip_io,
         )
+
+    def prefetch_c4_history(
+        self,
+        *,
+        req_pool_indices: torch.Tensor,
+        compressed_seq_lens: torch.Tensor,
+        layer_id: int,
+        rows: slice,
+        step_ctrl: torch.Tensor,
+        mailbox_sync: torch.Tensor,
+        hist_indices: torch.Tensor,
+        dirty_meta: torch.Tensor,
+        slot_idx: int,
+        q_ready: torch.Event | None,
+    ) -> torch.Event | None:
+        """Warm only this rank's rows of the next CSA's private attention KV.
+
+        The regular swap after merge + TP gather remains authoritative. It
+        resolves the reserved newest slot and fills misses from other ranks.
+        """
+        from sglang.kernels.ops.attention.dsv4.c4_tail_merge import c4_stage_prefetch
+
+        stream = self.c4_prefetch_stream
+        n = rows.stop - rows.start
+        if (
+            stream is None
+            or n <= 0
+            or rows.stop > req_pool_indices.numel()
+            or rows.stop > compressed_seq_lens.numel()
+            or hist_indices.shape[1] != self.top_k
+        ):
+            return None
+        if self._pool_layer_index is not None:
+            layer_id = self._pool_layer_index[layer_id]
+        # Fork after the producer. The single polling CTA cannot delay the
+        # query D2H that releases its own CPU scorer.
+        stream.wait_stream(device_module.current_stream())
+        if q_ready is not None:
+            stream.wait_event(q_ready)
+        with device_module.stream(stream):
+            ids = self._c4_prefetch_ids[:n]
+            c4_stage_prefetch(
+                step_ctrl,
+                mailbox_sync,
+                hist_indices[:n],
+                dirty_meta[:n],
+                self.num_real_reqs,
+                self._c4_prefetch_count,
+                ids,
+                slot_idx,
+                rows.start,
+                self.device_buffer_size,
+            )
+            self._run_swap_in_kernel(
+                req_pool_indices[rows],
+                compressed_seq_lens.reshape(-1)[rows],
+                ids,
+                layer_id,
+                prefetch=True,
+            )
+            return stream.record_event()
 
     def swap_in_selected_pages(
         self,

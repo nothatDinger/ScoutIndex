@@ -23,6 +23,7 @@ def _jit_c4_mailbox_ops_module() -> Module:
         cuda_files=["attention/c4_tail_merge.cuh"],
         cuda_wrappers=[
             ("record_q_begin", "C4MailboxOps::record_q_begin"),
+            ("stage_prefetch", "C4MailboxOps::stage_prefetch"),
             ("publish_q_ready", "C4MailboxOps::publish_q_ready"),
             ("record_step_timer", "C4MailboxOps::record_step_timer"),
         ],
@@ -68,6 +69,33 @@ def c4_publish_q_ready(
 def c4_record_step_timer(step_ctrl: torch.Tensor, field_idx: int) -> None:
     """Record ``%globaltimer`` into ``step_ctrl[field_idx]`` when sampling."""
     _jit_c4_mailbox_ops_module().record_step_timer(step_ctrl, int(field_idx))
+
+
+def c4_stage_prefetch(
+    step_ctrl: torch.Tensor,
+    mailbox_sync: torch.Tensor,
+    hist_indices: torch.Tensor,
+    dirty_meta: torch.Tensor,
+    num_real: torch.Tensor,
+    local_count: torch.Tensor,
+    out: torch.Tensor,
+    slot_idx: int,
+    row_start: int,
+    hot_size: int,
+) -> None:
+    """Acquire locally scored historical IDs without touching merge timing."""
+    _jit_c4_mailbox_ops_module().stage_prefetch(
+        step_ctrl,
+        mailbox_sync,
+        hist_indices,
+        dirty_meta,
+        num_real,
+        local_count,
+        out,
+        slot_idx,
+        row_start,
+        hot_size,
+    )
 
 
 def c4_wait_and_tail_merge(

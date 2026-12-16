@@ -966,6 +966,12 @@ class C4IndexerBackendMixin:
                         preshuffle=preshuffle,
                     )
                 in_graph_stage0 = None
+                prefetch_next = (
+                    target is not None
+                    and graph_mode == "in_graph"
+                    and getattr(hisparse_coordinator, "c4_prefetch_stream", None)
+                    is not None
+                )
                 if target is not None and graph_mode == "in_graph":
                     pred_q, pred_weights = target.predict_index_query(x, positions)
                     in_graph_stage0 = cpu_indexer.predict_in_graph(
@@ -983,6 +989,12 @@ class C4IndexerBackendMixin:
                         else prediction.mailbox_slot + 1,
                         stage_in_graph=gpu_first or prediction is not None,
                     )
+                    if prefetch_next and in_graph_stage0 is None:
+                        cpu_indexer.prefetch_next_csa(
+                            forward_batch,
+                            hisparse_coordinator,
+                            indexer_metadata.compressed_seq_lens,
+                        )
                 if not skip_compressor:
                     self.forward_indexer_compressor(
                         x=x,
@@ -1010,6 +1022,14 @@ class C4IndexerBackendMixin:
                         prediction=None,
                         in_graph_stage0=in_graph_stage0,
                     )
+                    # CPU first CSA starts the mailbox in the Top-K callback.
+                    # Only fork once this replay's sequence is live.
+                    if prefetch_next:
+                        cpu_indexer.prefetch_next_csa(
+                            forward_batch,
+                            hisparse_coordinator,
+                            indexer_metadata.compressed_seq_lens,
+                        )
                 else:
                     cpu_indexer.write_topk_in_graph(
                         raw_indices,

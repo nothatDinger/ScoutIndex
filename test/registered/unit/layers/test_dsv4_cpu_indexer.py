@@ -2263,7 +2263,12 @@ class TestC4CPUIndexer(unittest.TestCase):
     def test_in_graph_gpu_first_uses_two_breaks_and_reports_timing(self):
         self._check_in_graph_21_csa(gpu_first=True)
 
-    def _check_in_graph_21_csa(self, *, gpu_first):
+    def test_in_graph_prefetch_preserves_both_graph_schedules(self):
+        for gpu_first in (False, True):
+            with self.subTest(gpu_first=gpu_first):
+                self._check_in_graph_21_csa(gpu_first=gpu_first, prefetch=True)
+
+    def _check_in_graph_21_csa(self, *, gpu_first, prefetch=False):
         import sglang.srt.layers.attention.dsv4.cpu_indexer as cpu_idx_mod
         from sglang.kernels.ops.kvcache.dsv4_index_k_cache import index_key_views
         from sglang.srt.layers.attention.dsv4.cpu_indexer import (
@@ -2310,6 +2315,19 @@ class TestC4CPUIndexer(unittest.TestCase):
                 lambda: raw.fill_(int(q[0, 0, 1].float()) if lengths[0] else -1)
             )
 
+        pending_prefetch = {}
+        prefetched = []
+
+        def prefetch_history(**kw):
+            layer = kw["layer_id"]
+            self.assertEqual(layer, kw["slot_idx"] + 1)
+            self.assertEqual(kw["rows"], slice(0, 1))
+            self.assertEqual(kw["q_ready"] is None, layer == 1 and not gpu_first)
+            prefetched.append(layer)
+            event = _FakeEvent()
+            pending_prefetch[event] = layer
+            return event
+
         inputs0 = inputs[0]
         backend._forward_prepare_normal = Mock(return_value=(inputs0, weights))
         backend._score_c4_indexer_on_device = Mock(side_effect=first_gpu_score)
@@ -2329,6 +2347,10 @@ class TestC4CPUIndexer(unittest.TestCase):
         core = SimpleNamespace(
             positions=torch.tensor([259]), c4_sparse_page_indices=outputs[0]
         )
+
+        if prefetch:
+            backend.hisparse_coordinator.c4_prefetch_stream = object()
+            backend.hisparse_coordinator.prefetch_c4_history = prefetch_history
 
         # Emulate GPU stream/segment capture and %globaltimer on CPU so all 21 CSAs
         # run through the real C4MailboxPlan + C4MailboxWorker + C4Timing path.
@@ -2356,7 +2378,7 @@ class TestC4CPUIndexer(unittest.TestCase):
                 del other
 
             def wait_event(self, event):
-                del event
+                pending_prefetch.pop(event, None)
 
             def record_event(self):
                 return _FakeEvent()
@@ -2572,8 +2594,11 @@ class TestC4CPUIndexer(unittest.TestCase):
                 for i, indexer in enumerate(layers):
                     core.c4_sparse_raw_indices = outputs[i]
                     backend.forward_c4_indexer(weights, weights, indexer, batch)
+                    self.assertNotIn(i, pending_prefetch.values())
             end_seg()
 
+            self.assertEqual(prefetched, list(range(1, count)) if prefetch else [])
+            self.assertFalse(pending_prefetch)
             self.assertIsNone(batch.index_prediction)
             self.assertEqual(
                 backend._score_c4_indexer_on_device.call_count, int(gpu_first)

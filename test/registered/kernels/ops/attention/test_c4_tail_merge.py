@@ -34,6 +34,7 @@ class TestC4TailMergeKernel(CustomTestCase):
 
         wrappers = [
             ("record_q_begin", "C4MailboxOps::record_q_begin"),
+            ("stage_prefetch", "C4MailboxOps::stage_prefetch"),
             ("publish_q_ready", "C4MailboxOps::publish_q_ready"),
             ("record_step_timer", "C4MailboxOps::record_step_timer"),
         ]

@@ -238,6 +238,104 @@ def test_transfer_cache_dsv4_mla_copies_paged_token() -> None:
     )
 
 
+@pytest.mark.skipif(not is_cuda(), reason="DSV4 C4 mailbox requires CUDA.")
+def test_dsv4_prefetch_and_final_swap_use_separate_slot_tables() -> None:
+    from types import SimpleNamespace
+
+    from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
+    from sglang.srt.mem_cache.pool_host.common import alloc_mapped_host_buffer
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    host = torch.zeros((2, DSV4_PAGE_BYTES), dtype=torch.uint8, pin_memory=True)
+    kv = torch.zeros_like(host, device=device)
+    for pos in (2, 3):
+        _write_dsv4_token(host, 64 + pos, seed=pos)
+    _write_dsv4_token(kv, 76, seed=77)  # newest, outside LRU
+
+    c = object.__new__(HiSparseCoordinator)
+    c.is_dsv4_hisparse = True
+    c.enable_prefetch = c.skip_io = False
+    c._pool_layer_index = None
+    c.c4_prefetch_stream = torch.cuda.Stream(device=device)
+    c.mem_pool_device = SimpleNamespace(kv_buffer=[kv])
+    c.mem_pool_host = SimpleNamespace(kv_buffer=[host])
+    c.top_k, c.device_buffer_size = 2, 4
+    c.swap_in_block_size, c.item_size_bytes = 256, DSV4_ITEM_BYTES
+    c.req_to_host_pool = torch.arange(64, 72, device=device).repeat(2, 1)
+    c.req_device_buffer_token_locs = torch.tensor(
+        [[[0, 1, 2, 3, 4], [72, 73, 74, 75, 76]]], dtype=torch.int32, device=device
+    )
+    c.req_device_buffer_tokens = torch.full_like(c.req_device_buffer_token_locs, -1)
+    c.lru_slots = torch.arange(4, dtype=torch.int16, device=device).repeat(1, 2, 1)
+    c.top_k_device_locs_buffer = torch.full(
+        (3, 2), -99, dtype=torch.int32, device=device
+    )
+    c.num_real_reqs = torch.tensor([2], dtype=torch.int32, device=device)
+    c._c4_prefetch_ids = torch.empty_like(c.top_k_device_locs_buffer)
+    c._c4_prefetch_locs = torch.empty_like(c.top_k_device_locs_buffer)
+    c._c4_prefetch_count = torch.empty_like(c.num_real_reqs)
+
+    # Only row 1 belongs to this rank and is real. The padded row has an
+    # intentionally invalid request ID to catch a missing rank offset.
+    reqs = torch.tensor([0, 1, 999], device=device)
+    lengths = torch.tensor([2, 8, 8], dtype=torch.int32, device=device)
+    ctrl, ctrl_d = alloc_mapped_host_buffer((8,), torch.int64, device)
+    sync, sync_d = alloc_mapped_host_buffer((1, 16), torch.int64, device)
+    ids, ids_d = alloc_mapped_host_buffer((2, 2), torch.int32, device)
+    meta, meta_d = alloc_mapped_host_buffer((2, 6), torch.int32, device)
+    ctrl.zero_()
+    sync.zero_()
+    meta.zero_()
+    ctrl[0] = ctrl[2] = sync[0, 8] = 1
+    ids[0] = torch.tensor([2, 3])
+    meta[0] = torch.tensor([8, 1, 1, 1, 7, 7])
+
+    def warm():
+        done = c.prefetch_c4_history(
+            req_pool_indices=reqs,
+            compressed_seq_lens=lengths,
+            layer_id=0,
+            rows=slice(1, 3),
+            step_ctrl=ctrl_d,
+            mailbox_sync=sync_d,
+            hist_indices=ids_d,
+            dirty_meta=meta_d,
+            slot_idx=0,
+            q_ready=None,
+        )
+        torch.cuda.current_stream().wait_event(done)
+
+    warm()
+    torch.cuda.synchronize()
+    assert c._c4_prefetch_count.item() == 1
+    assert (c.top_k_device_locs_buffer == -99).all()
+    for pos, slot in zip((2, 3), c._c4_prefetch_locs[0].tolist(), strict=True):
+        assert torch.equal(
+            _read_dsv4_token(kv, slot).cpu(), _read_dsv4_token(host, 64 + pos)
+        )
+
+    # Replaying an unscored step must ignore stale mailbox contents.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        warm()
+    ctrl[0], ctrl[2] = 2, 0
+    graph.replay()
+    assert c._c4_prefetch_count.item() == 0
+    # The new tail displaced the second historical ID. Resolve it to the
+    # reserved device location without copying from the host.
+    final = torch.tensor([[0, 1], [2, 7], [-1, -1]], dtype=torch.int32, device=device)
+    locs = c.swap_in_selected_pages(reqs, lengths, final, layer_id=0)
+    assert locs[0].tolist() == [0, 1]
+    assert locs[1, 1].item() == 76
+    assert locs[2].tolist() == [-1, -1]
+    assert torch.equal(
+        _read_dsv4_token(kv, locs[1, 0].item()).cpu(), _read_dsv4_token(host, 66)
+    )
+    assert torch.equal(
+        _read_dsv4_token(kv, 76).cpu(), torch.cat(_dsv4_token_pattern(77))
+    )
+
+
 @pytest.mark.skipif(is_hip(), reason="DSV4 paged-layout HiSparse test is CUDA-only.")
 def test_dsv4_swap_in_reads_paged_host_layout() -> None:
     host_cache = torch.zeros(
