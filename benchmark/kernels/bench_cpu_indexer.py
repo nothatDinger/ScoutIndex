@@ -23,15 +23,14 @@ def load_baseline(ref):
     )
     # load_inline builds in a temporary directory. Resolve the selector from
     # the same revision as the scorer, including when benchmarking HEAD.
-    include = b'#include "cpu_indexer_topk.h"'
-    if include in code:
-        header = source.replace(".cpp", "_topk.h")
-        code = code.replace(
-            include,
-            subprocess.check_output(
+    for suffix in ("mailbox", "topk"):
+        header = source.replace(".cpp", f"_{suffix}.h")
+        include = f'#include "{Path(header).name}"'.encode()
+        if include in code:
+            content = subprocess.check_output(
                 ["git", "-C", repo, "cat-file", "blob", f"{ref}:{header}"]
-            ),
-        )
+            )
+            code = code.replace(include, content, 1).replace(include, b"")
     return load_inline(
         "index_baseline_" + hashlib.sha256(code).hexdigest()[:16],
         cpp_sources=code.decode(),

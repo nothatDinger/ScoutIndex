@@ -515,6 +515,8 @@ hist_topk_raw(const float *q_all, const float *w_all, const at::Tensor &keys,
     const int32_t length = meta[0];
     const int32_t dcount = meta[1];
     const int32_t tail_only = meta[2];
+    TORCH_CHECK(!meta[3] || (dcount == 1 && topk >= 2 && length > topk),
+                "invalid compact C4 history metadata");
     int32_t *row_idx = out_indices + lr * topk;
     float *row_val = out_scores + lr * topk;
     if (length <= topk) {
@@ -620,17 +622,21 @@ hist_topk_raw(const float *q_all, const float *w_all, const at::Tensor &keys,
             const auto offset = offsets[i] * kTile;
             int32_t *dst_idx = out_indices + row * topk;
             float *dst_val = out_scores + row * topk;
+            const bool compact = dirty_meta_base[row * dirty_stride + 3] == 1;
             if (clean_len == topk) {
               for (int64_t j = 0; j < topk; ++j) {
                 dst_idx[j] = static_cast<int32_t>(j);
                 dst_val[j] = scores[offset + j];
               }
+              if (compact)
+                c4_mailbox::compact_worst(dst_idx, dst_val, topk);
               selected[i] = 2;
             } else if (simd) {
-              selected[i] = c4_topk::select(scores + offset, clean_len, topk,
-                                            scratch + offset, dst_idx, dst_val)
-                                ? 1
-                                : 0;
+              selected[i] =
+                  c4_topk::select(scores + offset, clean_len, topk,
+                                  scratch + offset, dst_idx, dst_val, compact)
+                      ? 1
+                      : 0;
             }
           }
         }
@@ -647,6 +653,9 @@ hist_topk_raw(const float *q_all, const float *w_all, const at::Tensor &keys,
           c4_mailbox::portable_topk_with_scores(
               scores + offsets[i] * kTile, clean_len, topk,
               out_indices + row * topk, out_scores + row * topk);
+          if (dirty_meta_base[row * dirty_stride + 3] == 1)
+            c4_mailbox::compact_worst(out_indices + row * topk,
+                                      out_scores + row * topk, topk);
         }
       }
       if (profile) {
@@ -803,6 +812,8 @@ hist_topk_raw(const float *q_all, const float *w_all, const at::Tensor &keys,
           dst_idx[j] = clean_pos[dst_idx[j]];
       }
     }
+    if (meta[3] == 1)
+      c4_mailbox::compact_worst(dst_idx, dst_val, topk);
     if (profile) {
       metrics.select_ms +=
           std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
@@ -831,6 +842,7 @@ void hist_topk_tensors(const at::Tensor &query, const at::Tensor &weights,
   TORCH_CHECK(
       dirty_meta.device().is_cpu() && dirty_meta.scalar_type() == at::kInt &&
           dirty_meta.dim() == 2 && dirty_meta.size(0) == out_indices.size(0) &&
+          dirty_meta.size(1) >= c4_mailbox::kDirtyHeaderInts &&
           dirty_meta.is_contiguous(),
       "invalid dirty_meta tensor");
   bool amx_disabled = false;
@@ -865,6 +877,7 @@ void cpu_tail_merge(const at::Tensor &hist_indices,
   TORCH_CHECK(
       dirty_meta.device().is_cpu() && dirty_meta.scalar_type() == at::kInt &&
           dirty_meta.dim() == 2 && dirty_meta.size(0) == out_indices.size(0) &&
+          dirty_meta.size(1) >= c4_mailbox::kDirtyHeaderInts &&
           dirty_meta.is_contiguous(),
       "invalid dirty_meta");
 
@@ -903,9 +916,9 @@ void cpu_tail_merge(const at::Tensor &hist_indices,
                 topk * sizeof(int32_t));
     if (dcount == 0)
       continue;
-    std::memcpy(cur_scores.data(),
-                hist_scores.const_data_ptr<float>() + lr * topk,
-                topk * sizeof(float));
+    const auto *hist = hist_scores.const_data_ptr<float>() + lr * topk;
+    if (!meta[3])
+      std::memcpy(cur_scores.data(), hist, topk * sizeof(float));
 
     const float *q_row = q_all + lr * heads * kHeadDim;
     const float *w_row = w_all + lr * heads;
@@ -940,6 +953,15 @@ void cpu_tail_merge(const at::Tensor &hist_indices,
           s_live *= sf[0];
       }
 
+      if (meta[3]) {
+        TORCH_CHECK(topk >= 2 && dcount == 1 && hist[1] >= 0 && hist[1] < topk,
+                    "invalid compact Top-K slot");
+        const auto slot = static_cast<int64_t>(hist[1]);
+        if (c4_mailbox::score_pos_better(s_live, logical_pos, hist[0],
+                                         dst[slot]))
+          dst[slot] = logical_pos;
+        continue;
+      }
       int64_t worst = -1;
       for (int64_t j = 0; j < topk; ++j) {
         if (dst[j] < 0) {
@@ -1541,7 +1563,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         pybind11::call_guard<pybind11::gil_scoped_release>());
   m.def("build_dirty_meta", &c4_mailbox::build_dirty_meta, "page_table"_a,
         "lengths"_a, "write_locs"_a, "page_size"_a, "topk"_a, "row_start"_a,
-        "num_reqs"_a, "dirty_meta"_a,
+        "num_reqs"_a, "dirty_meta"_a, "compact_tail"_a = false,
         pybind11::call_guard<pybind11::gil_scoped_release>());
   auto bind_hist = [&](const char *name, auto fn) {
     m.def(name, fn, "query"_a, "weights"_a, "keys"_a, "scales"_a, "pages"_a,

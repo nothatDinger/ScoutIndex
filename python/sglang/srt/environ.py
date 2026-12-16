@@ -2223,6 +2223,8 @@ class Envs:
     # one graph segment via mapped host mailboxes and GPU live-slot tail merge;
     # "fused", "split" and "baseline" retain per-CSA host Top-K breaks.
     SGLANG_DSV4_C4_INDEX_GRAPH_MODE = EnvStr("in_graph")
+    # Independent experiments for HiSparse C4 lookahead decode.
+    SGLANG_DSV4_C4_COMPACT_TAIL = EnvBool(False)
     # Opt-in decode graph and C4 handoff measurements. Vary the sampling
     # phase relative to four-token writes and page boundaries.
     SGLANG_DSV4_C4_TIMING_DIR = EnvStr(None)

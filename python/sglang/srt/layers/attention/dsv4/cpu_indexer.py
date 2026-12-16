@@ -1451,6 +1451,7 @@ class _C4MailboxWorkspace:
                 int(row_slice.start),
                 valid_limit,
                 self.dirty_meta_host,
+                envs.SGLANG_DSV4_C4_COMPACT_TAIL.get(),
             )
         )
         pt_slice = page_table_cpu[row_slice]
@@ -1563,6 +1564,7 @@ class _C4MailboxWorkspace:
     ) -> tuple[list[dict[str, Any]], float]:
         self.worker.wait_step(step_seq)
         host_stats = self.plan.layer_stats()
+        compact_rows = int(self.dirty_meta_host[:, 3].sum().item())
         mask64 = (1 << 64) - 1
         l0_copied_ns = int(self.step_ctrl_host[4].item()) & mask64
         prev_done_ns = l0_copied_ns
@@ -1600,6 +1602,7 @@ class _C4MailboxWorkspace:
             entry.update(
                 predicted=True,
                 staged_next=(p < self.num_layers - 1),
+                compact_rows=compact_rows,
                 threads=num_threads,
                 next_stage_ms=0.0,
                 preceding_ms=preceding_ms,

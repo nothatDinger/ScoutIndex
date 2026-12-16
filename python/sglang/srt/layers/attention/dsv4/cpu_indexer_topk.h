@@ -85,7 +85,7 @@ kth(float *data, int64_t n, int64_t k) {
 // Break boundary ties by first logical position, independent of the team.
 __attribute__((target("avx512f,popcnt"))) inline bool
 select(const float *scores, int64_t n, int64_t k, float *scratch, int32_t *out,
-       float *out_scores = nullptr) {
+       float *out_scores = nullptr, bool compact = false) {
   int64_t nans = 0;
   for (int64_t i = 0; i < n; i += 16) {
     const auto mask = valid(n - i);
@@ -135,7 +135,14 @@ select(const float *scores, int64_t n, int64_t k, float *scratch, int32_t *out,
       return false;
     if (keep) {
       _mm512_mask_compressstoreu_epi32(out + count, keep, ids);
-      if (out_scores)
+      if (compact && equal && boundary.ties == 0) {
+        // IDs are emitted in logical order. The last retained cutoff tie
+        // is the worst slot, including when the cutoff is NaN.
+        const unsigned last = 1u << (31 - __builtin_clz(unsigned(equal)));
+        const auto slot = count + __builtin_popcount(keep & (last - 1));
+        out_scores[0] = scores[i + __builtin_ctz(last)];
+        out_scores[1] = static_cast<float>(slot);
+      } else if (out_scores && !compact)
         _mm512_mask_compressstoreu_ps(out_scores + count, keep, x);
     }
     count = next;
@@ -145,7 +152,7 @@ select(const float *scores, int64_t n, int64_t k, float *scratch, int32_t *out,
 }
 #else
 inline bool select(const float *, int64_t, int64_t, float *, int32_t *,
-                   float * = nullptr) {
+                   float * = nullptr, bool = false) {
   return false;
 }
 #endif

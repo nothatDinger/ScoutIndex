@@ -1767,6 +1767,65 @@ class TestC4CPUIndexer(unittest.TestCase):
                     self.assertGreaterEqual(layer["gap_ms"], 0)
                     self.assertGreaterEqual(layer["h2d_ms"], 0)
 
+    def test_compact_tail_matches_full_merge_and_handles_ties(self):
+        kernel = _cpu_kernel()
+        # Tail, interior, two dirty slots, no dirty slots, short, exactly K
+        # clean, all NaN. More than one SIMD vector of cutoff ties.
+        rows, k = 7, 17
+        lengths = torch.tensor([63, 56, 53, 45, 5, 18, 54], dtype=torch.int32)
+        pages = torch.arange(rows, dtype=torch.int32)[:, None]
+        writes = torch.tensor([62, 65, 128, 130, 256, 337, 437])
+        payload = torch.zeros((rows, 64 * 132), dtype=torch.uint8)
+        payload[:, : 64 * 128].view(FP8_DTYPE).view(rows, 64, 128)[:, :, 0] = 1
+        sf = payload[:, 64 * 128 :].view(torch.float32)
+        sf.fill_(1)
+        sf[0, [1, 35, 44, 62]] = 3
+        sf[1, 1] = 2
+        sf[-1].fill_(float("nan"))
+        keys, scales = index_key_views(payload, None, 64, False, False)
+        q = torch.ones(rows, 1, 128)
+        w = torch.ones(rows, 1)
+        lut = _value_table(FP8_DTYPE)
+        for batch, simd in ((True, True), (True, False), (False, True)):
+            for compact in (False, True):
+                dirty = torch.empty(rows, 10, dtype=torch.int32)
+                kernel.build_dirty_meta(
+                    pages, lengths, writes, 64, k, 0, rows, dirty, compact
+                )
+                idx = torch.empty(rows, k, dtype=torch.int32)
+                scores = torch.full((rows, k), -42.0)
+                kernel.fp8_hist_topk(
+                    q,
+                    w,
+                    keys,
+                    scales,
+                    pages,
+                    dirty,
+                    lut,
+                    2,
+                    idx,
+                    scores,
+                    False,
+                    simd,
+                    batch,
+                )
+                if compact:
+                    self.assertEqual(dirty[:, 3].tolist(), [1, 1, 0, 0, 0, 1, 1])
+                    # Poison unused values, including the old worst slot.
+                    scores[dirty[:, 3].bool(), 2:] = -1e7
+                merged = torch.empty_like(idx)
+                kernel.fp8_tail_merge(
+                    idx, scores, dirty, q, w, keys, scales, lut, 0, 0, merged
+                )
+                if not compact:
+                    reference = merged
+                else:
+                    self.assertTrue(torch.equal(reference, merged))
+                    self.assertIn(62, merged[0].tolist())
+                    self.assertEqual(sorted(merged[-1].tolist()), list(range(k)))
+        kernel.build_dirty_meta(pages, lengths, writes, 64, 1, 0, rows, dirty, True)
+        self.assertFalse(dirty[:, 3].any())
+
     def test_dirty_slot_hist_topk_and_tail_merge_exact_parity(self):
         import math
 

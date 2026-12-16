@@ -154,6 +154,7 @@ class TestC4TailMergeKernel(CustomTestCase):
                         0,
                         local_rows,
                         dirty_h,
+                        compact_tail=w_dtype == torch.bfloat16,
                     )
                     self.assertTrue(has_scored)
 

@@ -30,13 +30,13 @@
 namespace c4_mailbox {
 
 // Shared layout constants between C++ host worker and CUDA c4_tail_merge.cuh.
-// Dirty row row_meta[0..3]: [length, dirty_count, tail_only, reserved],
+// Dirty row row_meta[0..3]: [length, dirty_count, tail_only, compact_scores],
 // followed by dirty_count pairs of [logical_pos, physical_slot].
 inline constexpr int kDirtyHeaderInts = 4;
 
 // Step control uint64_t[8]:
 // [0] = step_seq, [1] = sample_active, [2] = has_scored_rows,
-// [3] = abort_flag, [4] = l0_copied_globaltimer_ns.
+// [3] = abort_flag, [4] = chain start, [5] = optional GPU first CSA done (ns).
 inline constexpr int kStepCtrlQwords = 8;
 
 // Per-predicted-layer sync uint64_t[16] (two 64-byte cache lines):
@@ -93,6 +93,17 @@ inline bool score_pos_better(float score_a, int32_t pos_a, float score_b,
   return pos_a < pos_b;
 }
 
+// Exactly one live candidate can replace at most the worst historical
+// winner. Store its score and slot in the first two floats of the row.
+inline void compact_worst(const int32_t *idx, float *scores, int64_t k) {
+  int64_t worst = 0;
+  for (int64_t j = 1; j < k; ++j)
+    if (score_pos_better(scores[worst], idx[worst], scores[j], idx[j]))
+      worst = j;
+  scores[0] = scores[worst];
+  scores[1] = static_cast<float>(worst);
+}
+
 inline void portable_topk_with_scores(const float *scores, int64_t n, int64_t k,
                                       int32_t *out_idx, float *out_scores) {
   static thread_local std::vector<std::pair<float, int32_t>> items;
@@ -117,7 +128,8 @@ inline bool build_dirty_meta(const at::Tensor &page_table,
                              const at::Tensor &lengths_tensor,
                              const std::optional<at::Tensor> &write_locs_opt,
                              int64_t page_size, int64_t topk, int64_t row_start,
-                             int64_t num_reqs, at::Tensor &dirty_meta) {
+                             int64_t num_reqs, at::Tensor &dirty_meta,
+                             bool compact_tail) {
   TORCH_CHECK(page_table.device().is_cpu() &&
                   page_table.scalar_type() == at::kInt && page_table.dim() == 2,
               "build_dirty_meta requires CPU int32 2D page_table");
@@ -234,6 +246,9 @@ inline bool build_dirty_meta(const at::Tensor &page_table,
     const int32_t dcount = static_cast<int32_t>(row_dirty.size());
     meta[1] = dcount;
     meta[2] = (dcount == 1 && row_dirty[0].first == length - 1) ? 1 : 0;
+    // length > topk here, so a single dirty slot leaves >= K clean
+    // candidates. Float32 represents each of these slot numbers exactly.
+    meta[3] = compact_tail && dcount == 1 && topk >= 2 && topk <= (1 << 24);
     for (int32_t d = 0; d < dcount; ++d) {
       meta[kDirtyHeaderInts + 2 * d] = row_dirty[d].first;
       meta[kDirtyHeaderInts + 2 * d + 1] = row_dirty[d].second;

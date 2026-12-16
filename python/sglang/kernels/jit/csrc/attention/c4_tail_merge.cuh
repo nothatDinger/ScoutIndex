@@ -288,9 +288,10 @@ __global__ void __launch_bounds__(256) c4_tail_merge_kernel(const __grid_constan
   } else {
     const int32_t* src_idx = params.hist_indices + static_cast<int64_t>(lr) * params.topk;
     const float* src_val = params.hist_scores + static_cast<int64_t>(lr) * params.topk;
+    const bool compact = dcount == 1 && params.topk >= 2 && ld_cv_i32(&meta[3]) == 1;
     for (uint32_t j = tid; j < params.topk; j += kBlockThreads) {
       s_idx[j] = ld_cv_i32(&src_idx[j]);
-      s_val[j] = ld_cv_f32(&src_val[j]);
+      if (!compact || j < 2) s_val[j] = ld_cv_f32(&src_val[j]);
     }
     __syncthreads();
 
@@ -366,7 +367,7 @@ __global__ void __launch_bounds__(256) c4_tail_merge_kernel(const __grid_constan
           }
           if (lane == 0) {
             const float w = weight_to_f32(w_row[h]) * params.weight_scale;
-            warp_acc += w * fmaxf(dot, 0.0f);
+            warp_acc += w * (dot < 0.0f ? 0.0f : dot);
           }
         }
         if (lane == 0) s_warp_score[warp_id] = warp_acc;
@@ -381,6 +382,17 @@ __global__ void __launch_bounds__(256) c4_tail_merge_kernel(const __grid_constan
           s_live_score = total;
         }
         __syncthreads();
+      }
+
+      if (compact) {
+        if (tid == 0) {
+          const auto slot = static_cast<uint32_t>(s_val[1]);
+          if (slot < params.topk && score_pos_better(s_live_score, logical_pos, s_val[0], s_idx[slot])) {
+            s_idx[slot] = logical_pos;
+          }
+        }
+        __syncthreads();
+        continue;
       }
 
       // Parallel reduction across [0, topk) to find the single worst slot.
