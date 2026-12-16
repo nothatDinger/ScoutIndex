@@ -93,6 +93,28 @@ SGL_DEVICE float ld_cv_f32(const float* ptr) {
 #endif
 }
 
+SGL_DEVICE int4 ld_cv_v4_i32(const int32_t* ptr) {
+#if !defined(USE_ROCM) && defined(__CUDA_ARCH__)
+  int4 v;
+  asm volatile("ld.global.cv.v4.s32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
+  return v;
+#else
+  const volatile int32_t* vp = reinterpret_cast<const volatile int32_t*>(ptr);
+  return make_int4(vp[0], vp[1], vp[2], vp[3]);
+#endif
+}
+
+SGL_DEVICE float4 ld_cv_v4_f32(const float* ptr) {
+#if !defined(USE_ROCM) && defined(__CUDA_ARCH__)
+  float4 v;
+  asm volatile("ld.global.cv.v4.f32 {%0, %1, %2, %3}, [%4];" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(ptr));
+  return v;
+#else
+  const volatile float* vp = reinterpret_cast<const volatile float*>(ptr);
+  return make_float4(vp[0], vp[1], vp[2], vp[3]);
+#endif
+}
+
 SGL_DEVICE void nanosleep_short() {
 #if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
   __nanosleep(64);
@@ -195,34 +217,9 @@ __global__ void c4_record_step_timer_kernel(uint64_t* step_ctrl, int32_t field_i
   }
 }
 
-__global__ void
-c4_wait_mailbox_kernel(const uint64_t* step_ctrl, uint64_t* mailbox_sync, int64_t sync_stride, int32_t slot_idx) {
-  using namespace device::c4_mailbox;
-  uint64_t* sync = mailbox_sync + static_cast<int64_t>(slot_idx) * sync_stride;
-  sync[c4_mailbox_layout::kCtaDoneIdx] = 0;
-
-  const uint64_t sample = ld_acquire_sys_u64(&step_ctrl[c4_mailbox_layout::kSampleActiveIdx]);
-  const uint64_t has_scored = ld_acquire_sys_u64(&step_ctrl[c4_mailbox_layout::kHasScoredRowsIdx]);
-  const uint64_t seq = ld_acquire_sys_u64(&step_ctrl[c4_mailbox_layout::kStepSeqIdx]);
-
-  if (sample != 0) {
-    sync[c4_mailbox_layout::kWaitEnterTimerIdx] = globaltimer_ns();
-  }
-  if (has_scored != 0) {
-    while (ld_acquire_sys_u64(&sync[c4_mailbox_layout::kTopkReadyIdx]) < seq) {
-      if (ld_acquire_sys_u64(&step_ctrl[c4_mailbox_layout::kAbortFlagIdx]) != 0) {
-        break;
-      }
-      nanosleep_short();
-    }
-  }
-  if (sample != 0) {
-    sync[c4_mailbox_layout::kWaitExitTimerIdx] = globaltimer_ns();
-  }
-}
-
 // One CTA on the prefetch stream, independent of the consumer's wait
-// counters and timestamps. Never expose stale IDs from an unscored replay.
+// counters and timestamps. Short-circuits immediately before spinning when
+// no local row exceeds the hot device buffer capacity.
 __global__ void c4_stage_prefetch_kernel(
     const uint64_t* step_ctrl,
     const uint64_t* sync,
@@ -239,22 +236,34 @@ __global__ void c4_stage_prefetch_kernel(
   using namespace device::c4_mailbox;
   __shared__ int32_t count;
   if (threadIdx.x == 0) {
-    count = min(rows, max(0, num_real[0] - row_start));
-    if (!ld_acquire_sys_u64(&step_ctrl[c4_mailbox_layout::kHasScoredRowsIdx])) count = 0;
+    int32_t c = min(rows, max(0, num_real[0] - row_start));
+    if (!ld_acquire_sys_u64(&step_ctrl[c4_mailbox_layout::kHasScoredRowsIdx])) c = 0;
+    int32_t any_eligible = 0;
+    for (int32_t r = 0; r < c; ++r) {
+      const int32_t* m = dirty_meta + r * dirty_stride;
+      if (ld_cv_i32(m) > hot_size && (ld_cv_i32(m + 1) == 0 || ld_cv_i32(m + 2) == 1)) {
+        any_eligible = 1;
+        break;
+      }
+    }
+    if (!any_eligible) c = 0;
     const auto seq = ld_acquire_sys_u64(&step_ctrl[c4_mailbox_layout::kStepSeqIdx]);
-    while (count && ld_acquire_sys_u64(&sync[c4_mailbox_layout::kTopkReadyIdx]) < seq) {
+    while (c && ld_acquire_sys_u64(&sync[c4_mailbox_layout::kTopkReadyIdx]) < seq) {
       if (ld_acquire_sys_u64(&step_ctrl[c4_mailbox_layout::kAbortFlagIdx])) {
-        count = 0;
+        c = 0;
         break;
       }
       nanosleep_short();
     }
-    local_count[0] = count;
+    count = c;
+    local_count[0] = c;
   }
   __syncthreads();
   // Read each mapped header once per row. Leave shared/interior writes
   // to the authoritative swap after tail merge.
   const int lane = threadIdx.x % 32;
+  const bool vec_ok =
+      (topk & 3) == 0 && ((reinterpret_cast<uintptr_t>(hist_indices) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0u;
   for (int row = threadIdx.x / 32; row < count; row += blockDim.x / 32) {
     const auto* meta = dirty_meta + row * dirty_stride;
     int eligible = 0;
@@ -262,9 +271,19 @@ __global__ void c4_stage_prefetch_kernel(
       eligible = ld_cv_i32(meta) > hot_size && (ld_cv_i32(meta + 1) == 0 || ld_cv_i32(meta + 2) == 1);
     }
     eligible = __shfl_sync(0xffffffffu, eligible, 0);
-    for (int col = lane; col < topk; col += 32) {
-      const int64_t i = static_cast<int64_t>(row) * topk + col;
-      out[i] = eligible ? ld_cv_i32(hist_indices + i) : -1;
+    const int64_t row_off = static_cast<int64_t>(row) * topk;
+    if (vec_ok) {
+      int4* out4 = reinterpret_cast<int4*>(out + row_off);
+      const int32_t* src_row = hist_indices + row_off;
+      const int vec_k = topk >> 2;
+      const int4 neg1 = make_int4(-1, -1, -1, -1);
+      for (int col4 = lane; col4 < vec_k; col4 += 32) {
+        out4[col4] = eligible ? ld_cv_v4_i32(src_row + (col4 << 2)) : neg1;
+      }
+    } else {
+      for (int col = lane; col < topk; col += 32) {
+        out[row_off + col] = eligible ? ld_cv_i32(hist_indices + row_off + col) : -1;
+      }
     }
   }
 }
@@ -306,6 +325,8 @@ __global__ void __launch_bounds__(256) c4_tail_merge_kernel(const __grid_constan
   float* s_val = reinterpret_cast<float*>(smem_raw);
   int32_t* s_idx = reinterpret_cast<int32_t*>(s_val + params.topk);
 
+  __shared__ uint64_t s_sample;
+  __shared__ int32_t s_meta[4];
   __shared__ float s_key[kHeadDim];
   __shared__ float s_key_scale;
   __shared__ float s_live_score;
@@ -319,10 +340,40 @@ __global__ void __launch_bounds__(256) c4_tail_merge_kernel(const __grid_constan
   const uint32_t warp_id = tid >> 5;
   const uint32_t lane = tid & 31;
 
+  // Fused mailbox acquire wait (eliminates separate c4_wait_mailbox_kernel launch).
+  uint64_t* sync = params.mailbox_sync + static_cast<int64_t>(params.slot_idx) * params.sync_stride;
+  if (tid == 0) {
+    const uint64_t sample = ld_acquire_sys_u64(&params.step_ctrl[c4_mailbox_layout::kSampleActiveIdx]);
+    const uint64_t has_scored = ld_acquire_sys_u64(&params.step_ctrl[c4_mailbox_layout::kHasScoredRowsIdx]);
+    const uint64_t seq = ld_acquire_sys_u64(&params.step_ctrl[c4_mailbox_layout::kStepSeqIdx]);
+    s_sample = sample;
+    if (sample != 0 && lr == 0) {
+      sync[c4_mailbox_layout::kWaitEnterTimerIdx] = globaltimer_ns();
+    }
+    if (has_scored != 0) {
+      while (ld_acquire_sys_u64(&sync[c4_mailbox_layout::kTopkReadyIdx]) < seq) {
+        if (ld_acquire_sys_u64(&params.step_ctrl[c4_mailbox_layout::kAbortFlagIdx]) != 0) {
+          break;
+        }
+        nanosleep_short();
+      }
+    }
+    if (sample != 0 && lr == 0) {
+      sync[c4_mailbox_layout::kWaitExitTimerIdx] = globaltimer_ns();
+    }
+  }
+  __syncthreads();
+
   const int32_t* meta = params.dirty_meta + static_cast<int64_t>(lr) * params.dirty_stride;
-  const int32_t length = ld_cv_i32(&meta[0]);
-  const int32_t dcount = ld_cv_i32(&meta[1]);
+  if (tid < 4) {
+    s_meta[tid] = ld_cv_i32(&meta[tid]);
+  }
+  __syncthreads();
+
+  const int32_t length = s_meta[0];
+  const int32_t dcount = s_meta[1];
   int32_t* dst = params.out_indices + static_cast<int64_t>(lr) * params.topk;
+  const bool vec_k_ok = (params.topk & 3u) == 0u;
 
   if (length <= static_cast<int32_t>(params.topk)) {
     for (uint32_t j = tid; j < params.topk; j += kBlockThreads) {
@@ -330,16 +381,46 @@ __global__ void __launch_bounds__(256) c4_tail_merge_kernel(const __grid_constan
     }
   } else if (dcount <= 0 || lr >= params.valid_rows) {
     const int32_t* src = params.hist_indices + static_cast<int64_t>(lr) * params.topk;
-    for (uint32_t j = tid; j < params.topk; j += kBlockThreads) {
-      dst[j] = ld_cv_i32(&src[j]);
+    if (vec_k_ok && ((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15u) == 0u) {
+      int4* dst4 = reinterpret_cast<int4*>(dst);
+      const uint32_t vec_k = params.topk >> 2;
+      for (uint32_t j4 = tid; j4 < vec_k; j4 += kBlockThreads) {
+        dst4[j4] = ld_cv_v4_i32(src + (j4 << 2));
+      }
+    } else {
+      for (uint32_t j = tid; j < params.topk; j += kBlockThreads) {
+        dst[j] = ld_cv_i32(&src[j]);
+      }
     }
   } else {
     const int32_t* src_idx = params.hist_indices + static_cast<int64_t>(lr) * params.topk;
     const float* src_val = params.hist_scores + static_cast<int64_t>(lr) * params.topk;
-    const bool compact = dcount == 1 && params.topk >= 2 && ld_cv_i32(&meta[3]) == 1;
-    for (uint32_t j = tid; j < params.topk; j += kBlockThreads) {
-      s_idx[j] = ld_cv_i32(&src_idx[j]);
-      if (!compact || j < 2) s_val[j] = ld_cv_f32(&src_val[j]);
+    const bool compact = dcount == 1 && params.topk >= 2 && s_meta[3] == 1;
+    if (vec_k_ok && (reinterpret_cast<uintptr_t>(src_idx) & 15u) == 0u) {
+      int4* s_idx4 = reinterpret_cast<int4*>(s_idx);
+      const uint32_t vec_k = params.topk >> 2;
+      for (uint32_t j4 = tid; j4 < vec_k; j4 += kBlockThreads) {
+        s_idx4[j4] = ld_cv_v4_i32(src_idx + (j4 << 2));
+      }
+    } else {
+      for (uint32_t j = tid; j < params.topk; j += kBlockThreads) {
+        s_idx[j] = ld_cv_i32(&src_idx[j]);
+      }
+    }
+    if (compact) {
+      if (tid < 2) {
+        s_val[tid] = ld_cv_f32(&src_val[tid]);
+      }
+    } else if (vec_k_ok && (reinterpret_cast<uintptr_t>(src_val) & 15u) == 0u) {
+      float4* s_val4 = reinterpret_cast<float4*>(s_val);
+      const uint32_t vec_k = params.topk >> 2;
+      for (uint32_t j4 = tid; j4 < vec_k; j4 += kBlockThreads) {
+        s_val4[j4] = ld_cv_v4_f32(src_val + (j4 << 2));
+      }
+    } else {
+      for (uint32_t j = tid; j < params.topk; j += kBlockThreads) {
+        s_val[j] = ld_cv_f32(&src_val[j]);
+      }
     }
     __syncthreads();
 
@@ -361,7 +442,19 @@ __global__ void __launch_bounds__(256) c4_tail_merge_kernel(const __grid_constan
         const uint32_t slot = static_cast<uint32_t>(phys_slot) % params.page_size;
         const uint8_t* page_ptr = params.kv_payload + static_cast<int64_t>(page) * params.kv_page_stride;
         if constexpr (kIsFp4) {
-          if (tid < 64) {
+          if (tid < 16 && (reinterpret_cast<uintptr_t>(page_ptr + slot * 64) & 3u) == 0u) {
+            const uint32_t packed4 = reinterpret_cast<const uint32_t*>(page_ptr + slot * 64)[tid];
+            const uint32_t scale_word = *reinterpret_cast<const uint32_t*>(page_ptr + params.page_size * 64 + slot * 4);
+            const uint32_t g = tid >> 2;
+            const float sc = e8m0_byte_to_f32(static_cast<uint8_t>((scale_word >> (g * 8)) & 0xFFu));
+#pragma unroll
+            for (uint32_t b_idx = 0; b_idx < 4; ++b_idx) {
+              const uint8_t b = static_cast<uint8_t>((packed4 >> (b_idx * 8)) & 0xFFu);
+              const uint32_t base = (tid << 3) + (b_idx << 1);
+              s_key[base] = fp4_e2m1_nibble_to_f32(b & 0xFu) * sc;
+              s_key[base + 1] = fp4_e2m1_nibble_to_f32(b >> 4) * sc;
+            }
+          } else if (tid < 64) {
             const uint32_t g = tid >> 4;
             const uint8_t scale_byte = page_ptr[params.page_size * 64 + slot * 4 + g];
             const float sc = e8m0_byte_to_f32(scale_byte);
@@ -370,7 +463,16 @@ __global__ void __launch_bounds__(256) c4_tail_merge_kernel(const __grid_constan
             s_key[2 * tid + 1] = fp4_e2m1_nibble_to_f32(b >> 4) * sc;
           }
         } else {
-          if (tid < 128) {
+          if (!params.preshuffle && (reinterpret_cast<uintptr_t>(page_ptr + slot * 128) & 3u) == 0u) {
+            if (tid < 32) {
+              const uint32_t packed4 = reinterpret_cast<const uint32_t*>(page_ptr + slot * 128)[tid];
+#pragma unroll
+              for (uint32_t b_idx = 0; b_idx < 4; ++b_idx) {
+                const uint8_t b = static_cast<uint8_t>((packed4 >> (b_idx * 8)) & 0xFFu);
+                s_key[(tid << 2) + b_idx] = fp8_e4m3_byte_to_f32<kIsFnuz>(b);
+              }
+            }
+          } else if (tid < 128) {
             uint32_t byte_off = slot * 128 + tid;
             if (params.preshuffle) {
               const uint32_t tile = slot / kTile;
@@ -496,17 +598,26 @@ __global__ void __launch_bounds__(256) c4_tail_merge_kernel(const __grid_constan
       __syncthreads();
     }
 
-    for (uint32_t j = tid; j < params.topk; j += kBlockThreads) {
-      dst[j] = s_idx[j];
+    if (vec_k_ok && (reinterpret_cast<uintptr_t>(dst) & 15u) == 0u) {
+      int4* dst4 = reinterpret_cast<int4*>(dst);
+      const int4* s_idx4 = reinterpret_cast<const int4*>(s_idx);
+      const uint32_t vec_k = params.topk >> 2;
+      for (uint32_t j4 = tid; j4 < vec_k; j4 += kBlockThreads) {
+        dst4[j4] = s_idx4[j4];
+      }
+    } else {
+      for (uint32_t j = tid; j < params.topk; j += kBlockThreads) {
+        dst[j] = s_idx[j];
+      }
     }
   }
 
-  if (ld_acquire_sys_u64(&params.step_ctrl[c4_mailbox_layout::kSampleActiveIdx]) != 0) {
+  if (s_sample != 0) {
     __syncthreads();
     if (tid == 0) {
-      uint64_t* sync = params.mailbox_sync + static_cast<int64_t>(params.slot_idx) * params.sync_stride;
       auto* counter = reinterpret_cast<unsigned long long*>(&sync[c4_mailbox_layout::kCtaDoneIdx]);
-      if (atomicAdd(counter, 1ULL) + 1ULL == static_cast<unsigned long long>(gridDim.x)) {
+      const unsigned long long grid = static_cast<unsigned long long>(gridDim.x);
+      if ((atomicAdd(counter, 1ULL) + 1ULL) % grid == 0ULL) {
         st_release_sys_u64(&sync[c4_mailbox_layout::kMergeDoneTimerIdx], globaltimer_ns());
       }
     }
@@ -675,13 +786,6 @@ struct C4TailMergeKernel {
     if (local_rows == 0 || topk == 0) return;
 
     const DLDevice dev = device.unwrap();
-    LaunchKernel(1, 1, dev)(
-        c4_wait_mailbox_kernel,
-        static_cast<const uint64_t*>(step_ctrl.data_ptr()),
-        static_cast<uint64_t*>(mailbox_sync.data_ptr()),
-        mailbox_sync.stride(0),
-        slot_idx);
-
     const std::size_t smem_bytes = static_cast<std::size_t>(topk) * (sizeof(float) + sizeof(int32_t));
     static constexpr auto kernel_fn = c4_tail_merge_kernel<kIsFp4, WeightT, kIsFnuz>;
     if (smem_bytes > 48 * 1024) {

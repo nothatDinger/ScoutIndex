@@ -954,7 +954,12 @@ class C4IndexerBackendMixin:
                 num_reqs = forward_batch.req_pool_indices.numel()
                 target = target_ref() if target_ref is not None else None
                 if prediction is None and graph_mode == "in_graph":
-                    cpu_indexer.stage_query(
+                    stage_fn = (
+                        cpu_indexer.bind_gpu_first_in_graph
+                        if gpu_first
+                        else cpu_indexer.stage_query
+                    )
+                    stage_fn(
                         q_indexer,
                         weights,
                         token_to_kv_pool,

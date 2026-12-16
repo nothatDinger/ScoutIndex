@@ -9,6 +9,7 @@ import threading
 import weakref
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cache, partial
 from pathlib import Path
@@ -127,6 +128,168 @@ class _QueryStage(NamedTuple):
     prediction: IndexPrediction
 
 
+def _parse_cpulist(spec: str) -> set[int]:
+    out: set[int] = set()
+    for part in spec.strip().split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if "-" in token:
+            lo_s, hi_s = token.split("-", 1)
+            out.update(range(int(lo_s), int(hi_s) + 1))
+        else:
+            out.add(int(token))
+    return out
+
+
+def _ordered_physical_cores(cpus: set[int], cpu_root: Path) -> list[int]:
+    # Pick the lowest logical CPU ID in `cpus` for each unique SMT sibling group.
+    seen_groups: set[str] = set()
+    ordered: list[int] = []
+    for cpu in sorted(cpus):
+        group_key = str(cpu)
+        try:
+            raw = (
+                (cpu_root / f"cpu{cpu}" / "topology/thread_siblings_list")
+                .read_text()
+                .strip()
+            )
+            if raw:
+                group_key = raw
+        except OSError:
+            pass
+        if group_key not in seen_groups:
+            seen_groups.add(group_key)
+            ordered.append(cpu)
+    return ordered
+
+
+def _select_rank_physical_cpus(
+    affinity: set[int],
+    *,
+    num_threads: int,
+    rank_in_group: int,
+    group_world: int,
+    numa_cpus: set[int] | None = None,
+    cpu_root: Path = Path("/sys/devices/system/cpu"),
+) -> list[int]:
+    if (
+        num_threads <= 0
+        or group_world <= 0
+        or not (0 <= rank_in_group < group_world)
+        or not affinity
+    ):
+        return []
+    needed = group_world * num_threads
+    if numa_cpus:
+        local_phys = _ordered_physical_cores(affinity & numa_cpus, cpu_root)
+        if len(local_phys) >= needed:
+            start = rank_in_group * num_threads
+            return local_phys[start : start + num_threads]
+    all_phys = _ordered_physical_cores(affinity, cpu_root)
+    if len(all_phys) >= needed:
+        start = rank_in_group * num_threads
+        return all_phys[start : start + num_threads]
+    return []
+
+
+@cache
+def _gpu_pci_sysfs_dir(
+    device_index: int, pci_root: Path = Path("/sys/bus/pci/devices")
+) -> Path | None:
+    try:
+        from cuda.bindings import runtime as rt
+
+        err, raw = rt.cudaDeviceGetPCIBusId(24, int(device_index))
+        if err != rt.cudaError_t.cudaSuccess or not raw:
+            return None
+        bdf = (
+            raw.decode("ascii", errors="ignore")
+            if isinstance(raw, (bytes, bytearray))
+            else str(raw)
+        )
+        bdf = bdf.split("\x00", 1)[0].strip().lower()
+        if not bdf:
+            return None
+        path = pci_root / bdf
+        return path if path.is_dir() else None
+    except Exception:
+        return None
+
+
+def _gpu_numa_info(device_index: int) -> tuple[int | None, set[int] | None]:
+    pci_dir = _gpu_pci_sysfs_dir(device_index)
+    if pci_dir is None:
+        return None, None
+    numa_node: int | None = None
+    numa_cpus: set[int] | None = None
+    try:
+        val = int((pci_dir / "numa_node").read_text().strip())
+        if val >= 0:
+            numa_node = val
+    except (OSError, ValueError):
+        pass
+    try:
+        parsed = _parse_cpulist((pci_dir / "local_cpulist").read_text())
+        if parsed:
+            numa_cpus = parsed
+    except (OSError, ValueError):
+        pass
+    return numa_node, numa_cpus
+
+
+@cache
+def _cached_worker_core_affinity(
+    device_index: int,
+    num_threads: int,
+    local_rank: int,
+    local_ranks: int,
+) -> tuple[int, ...]:
+    if not hasattr(os, "sched_getaffinity"):
+        return ()
+    affinity = os.sched_getaffinity(0)
+    my_numa, numa_cpus = _gpu_numa_info(device_index)
+    slot_rank = local_rank
+    slot_world = max(1, local_ranks)
+    if local_ranks > 1 and my_numa is not None and 0 <= device_index < local_ranks:
+        peers = [i for i in range(local_ranks) if _gpu_numa_info(i)[0] == my_numa]
+        if device_index in peers:
+            slot_rank = peers.index(device_index)
+            slot_world = len(peers)
+    selected = tuple(
+        _select_rank_physical_cpus(
+            affinity,
+            num_threads=num_threads,
+            rank_in_group=slot_rank,
+            group_world=slot_world,
+            numa_cpus=numa_cpus,
+        )
+    )
+    if selected:
+        logger.info(
+            "HiSparse C4 CPU indexer pinned rank (local %d/%d, device %d) "
+            "OpenMP workers to physical CPUs %s",
+            local_rank,
+            local_ranks,
+            device_index,
+            list(selected),
+        )
+    return selected
+
+
+def _resolve_worker_core_affinity(
+    device_index: int,
+    num_threads: int,
+    local_rank: int,
+    local_ranks: int,
+) -> tuple[int, ...]:
+    if not envs.SGLANG_DSV4_CPU_INDEXER_PIN_CORES.get():
+        return ()
+    return _cached_worker_core_affinity(
+        int(device_index), int(num_threads), int(local_rank), int(local_ranks)
+    )
+
+
 def _physical_core_count(affinity: set[int], cpu_root: Path) -> int:
     # SMT siblings have the same list even if only one sibling is in this cpuset.
     try:
@@ -225,11 +388,13 @@ class CPUDecodeIndexer:
             )
         self.row_shard = None
         local_ranks = 1
+        local_rank = 0
         if torch.distributed.is_initialized():
             parallel = get_parallel()
             local_ranks = max(
                 1, parallel.launch_world_size * parallel.dp_size // parallel.nnodes
             )
+            local_rank = torch.distributed.get_rank() % local_ranks
             if parallel.attn_tp_size > 1 and parallel.attn_cp_size == 1:
                 self.row_shard = RowShard(
                     group=parallel.attn_tp_group,
@@ -237,6 +402,8 @@ class CPUDecodeIndexer:
                     world=parallel.attn_tp_size,
                     row_align=1,
                 )
+        self._local_rank = local_rank
+        self._local_ranks = local_ranks
         configured = envs.SGLANG_DSV4_CPU_INDEXER_THREADS.get()
         # Use the same budget across diagnostic schedules for a given model.
         physical_cores = (
@@ -254,6 +421,8 @@ class CPUDecodeIndexer:
         self._write_locs_cpu: torch.Tensor | None = None
         self._in_graph_ws: _C4MailboxWorkspace | None = None
         self._in_graph_pool: Any = None
+        self._gpu_first_spec: tuple[int, int, int] | None = None
+        self._kicked_in_prepare: bool = False
 
     def _shard_for(self, rows: int) -> RowShard | None:
         # A single query has no row-level parallelism. Decide from the static
@@ -281,6 +450,7 @@ class CPUDecodeIndexer:
         compressed_seq_lens: torch.Tensor,
         write_locs: torch.Tensor | None,
     ) -> None:
+        self._kicked_in_prepare = False
         self._sample = current_c4_sample.get() if self._time_c4 else None
         if self._sample is not None:
             self._sample.prepare_start.record()
@@ -344,7 +514,7 @@ class CPUDecodeIndexer:
                 f"{tuple(page_table.shape)}"
             )
         self.stable_lengths = [0] * len(self.lengths)
-        if pages and write_locs_cpu is not None:
+        if self._gpu_first_spec is None and pages and write_locs_cpu is not None:
             # A page may appear in several requests. Exclude every physical
             # destination of this step, including the compressor's dummy slot.
             writing_pages = write_locs_cpu // self.page_size
@@ -355,9 +525,24 @@ class CPUDecodeIndexer:
                 min(length, first * self.page_size)
                 for length, first in zip(self.lengths, first_busy)
             ]
+        ws_step = None
+        if self._gpu_first_spec is not None:
+            _, num_reqs, _ = self._gpu_first_spec
+            ws_step = self._prepare_mailbox_step(num_reqs)
         if self._sample is not None:
             self._sample.prepare_ms = (perf_counter_ns() - started) * 1e-6
             self._sample.ready.record()
+        if ws_step is not None:
+            assert self._gpu_first_spec is not None
+            layer_id, num_reqs, topk = self._gpu_first_spec
+            gpu_first = None
+            if self._sample is not None:
+                rows = [
+                    (i, n) for i, n in enumerate(self.lengths[:num_reqs]) if n > topk
+                ]
+                gpu_first = self._sample.stage(layer_id, rows)
+            self._kick_mailbox(ws_step, gpu_first=gpu_first)
+            self._kicked_in_prepare = True
 
     def _ensure_in_graph_workspace(
         self,
@@ -399,6 +584,44 @@ class CPUDecodeIndexer:
             preshuffle=preshuffle,
             use_amx=self.use_amx,
         )
+
+    def bind_gpu_first_in_graph(
+        self,
+        q: IndexerQuery,
+        weights: torch.Tensor,
+        pool: DeepSeekV4TokenToKVPool | GLMIndexKeyCache,
+        layer_id: int,
+        num_reqs: int,
+        out_shape: tuple[int, int],
+        *,
+        in_graph_chain: tuple[tuple[int, float, bool], ...],
+        fp8_dtype: torch.dtype = torch.float8_e4m3fn,
+        preshuffle: bool = False,
+    ) -> None:
+        """Bind mailbox workspace for GPU-resident L0 without splitting the CUDA graph."""
+        if self._in_graph_ws is None:
+            with _relaxed_cuda_capture_mode(weights.device):
+                self._ensure_in_graph_workspace(
+                    q,
+                    weights,
+                    pool,
+                    out_shape,
+                    in_graph_chain,
+                    fp8_dtype,
+                    preshuffle,
+                )
+        self._gpu_first_spec = (layer_id, int(num_reqs), int(out_shape[1]))
+        if get_breakable_capture_recorder() is not None or self._kicked_in_prepare:
+            return
+        gpu_first = None
+        if self._sample is not None:
+            rows = [
+                (i, n)
+                for i, n in enumerate(self.lengths[:num_reqs])
+                if n > out_shape[1]
+            ]
+            gpu_first = self._sample.stage(layer_id, rows)
+        self._kick_mailbox(self._prepare_mailbox_step(num_reqs), gpu_first=gpu_first)
 
     def _stage_query_on_capture(
         self,
@@ -855,6 +1078,8 @@ class CPUDecodeIndexer:
             num_init_tokens=self.num_init_tokens,
             num_local_tokens=self.num_local_tokens,
             record_timing=self._sample is not None,
+            local_rank=self._local_rank,
+            local_ranks=self._local_ranks,
         )
 
     def mark_gpu_first_done(self) -> None:
@@ -1351,6 +1576,27 @@ def _device_index_k_payload(
     return view
 
 
+@contextmanager
+def _relaxed_cuda_capture_mode(device: torch.device):
+    if device.type != "cuda":
+        yield
+        return
+    try:
+        from cuda.bindings import runtime as rt
+    except ImportError:
+        yield
+        return
+    err, prev_mode = rt.cudaThreadExchangeStreamCaptureMode(
+        rt.cudaStreamCaptureMode.cudaStreamCaptureModeRelaxed
+    )
+    swapped = err == rt.cudaError_t.cudaSuccess and prev_mode is not None
+    try:
+        yield
+    finally:
+        if swapped:
+            rt.cudaThreadExchangeStreamCaptureMode(prev_mode)
+
+
 class _C4MailboxWorkspace:
     """Mapped pinned host mailboxes and C++ plan for one CUDA Graph bucket."""
 
@@ -1529,6 +1775,8 @@ class _C4MailboxWorkspace:
             pt_local[: pt_slice.size(0), : pt_slice.size(1)].copy_(pt_slice)
 
         step_seq = int(self.worker.allocate_step_seq())
+        if sample_active:
+            self.mailbox_sync_host[:, 12] = 0
         self.step_ctrl_host[0] = step_seq
         self.step_ctrl_host[1] = 1 if sample_active else 0
         self.step_ctrl_host[2] = 1 if has_scored else 0
@@ -1608,7 +1856,17 @@ class _C4MailboxWorkspace:
         num_init_tokens: int,
         num_local_tokens: int,
         record_timing: bool,
+        local_rank: int = 0,
+        local_ranks: int = 1,
     ) -> None:
+        if hasattr(self.worker, "set_core_affinity"):
+            dev_idx = self.device.index or 0
+            pin_cores = _resolve_worker_core_affinity(
+                dev_idx, num_threads, local_rank, local_ranks
+            )
+            if getattr(self, "_last_pin_cores", None) != pin_cores:
+                self.worker.set_core_affinity(list(pin_cores))
+                self._last_pin_cores = pin_cores
         self.worker.kick_plan(
             self.plan,
             step_seq,

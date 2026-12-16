@@ -1,4 +1,5 @@
 import json
+import os
 import unittest
 from contextlib import nullcontext
 from functools import partial
@@ -2603,8 +2604,8 @@ class TestC4CPUIndexer(unittest.TestCase):
             self.assertEqual(
                 backend._score_c4_indexer_on_device.call_count, int(gpu_first)
             )
-            self.assertEqual(len(graph._break_fns), 3 - int(gpu_first))
-            self.assertEqual(len(graph._segments), 4 - int(gpu_first))
+            self.assertEqual(len(graph._break_fns), 3 - 2 * int(gpu_first))
+            self.assertEqual(len(graph._segments), 4 - 2 * int(gpu_first))
 
             for dim, length in ((0, 64), (1, 65), (0, 0)):
                 inputs.zero_()
@@ -2948,6 +2949,473 @@ class TestC4CPUIndexer(unittest.TestCase):
                     self.assertEqual(sorted(idx_b[p][r].tolist()), sorted(ref.tolist()))
         finally:
             worker.close()
+
+    def test_hist_topk_skips_out_scores_writes_when_dcount_zero(self):
+        """Verify dcount==0 and short rows skip out_scores writes while preserving tail-merge parity."""
+        kernel = _cpu_kernel(amx=False)
+        page_size = 64
+        heads = 32
+        topk = 8
+        num_pages = 8
+        g = torch.Generator(device="cpu").manual_seed(20261218)
+
+        raw_k = torch.randint(
+            0, 254, (num_pages, page_size * 128), generator=g, dtype=torch.uint8
+        )
+        raw_k = torch.where((raw_k & 0x7F) == 0x7F, raw_k - 1, raw_k)
+        raw_s = (
+            torch.rand((num_pages, page_size), generator=g, dtype=torch.float32) + 0.25
+        ).view(torch.uint8)
+        payload = torch.cat([raw_k, raw_s.reshape(num_pages, page_size * 4)], dim=1)
+        keys_view, scales_view = index_key_views(payload, None, page_size, False, False)
+        values = _value_table(FP8_DTYPE)
+
+        # Row 0: short row (length <= topk)
+        # Row 1: dcount == 0 (length > topk, no dirty slot on page 1 or 2)
+        # Row 2: dcount == 1, compact tail (meta[3] == 1, write to page 4 slot 2 -> pos 66)
+        # Row 3: dcount == 2, interior + tail (shared page 3 slot 5 + page 5 slot 0)
+        page_table = torch.tensor([[1, 2], [1, 2], [2, 4], [3, 5]], dtype=torch.int32)
+        lengths = torch.tensor([6, 120, 67, 65], dtype=torch.int32)
+        write_locs = torch.tensor(
+            [6 * 64, 6 * 64 + 1, 4 * 64 + 2, 3 * 64 + 5, 5 * 64 + 0],
+            dtype=torch.int64,
+        )
+        dirty_meta = torch.zeros((4, 16), dtype=torch.int32)
+        has_scored = kernel.build_dirty_meta(
+            page_table,
+            lengths,
+            write_locs,
+            page_size,
+            topk,
+            0,
+            4,
+            dirty_meta,
+            True,
+        )
+        self.assertTrue(has_scored)
+        self.assertEqual(dirty_meta[:, 1].tolist(), [0, 0, 1, 2])
+        self.assertEqual(dirty_meta[:, 3].tolist(), [0, 0, 1, 0])
+
+        q_u8 = torch.randint(0, 120, (4, heads, 128), generator=g, dtype=torch.uint8)
+        q_f32 = values[q_u8.long()]
+        w_f32 = torch.rand((4, heads), generator=g, dtype=torch.float32) + 0.1
+
+        sentinel = -12345.0
+        for use_batch in (True, False):
+            for use_simd in (True, False):
+                out_idx = torch.full((4, topk), -99, dtype=torch.int32)
+                out_val = torch.full((4, topk), sentinel, dtype=torch.float32)
+                kernel.fp8_hist_topk(
+                    q_f32,
+                    w_f32,
+                    keys_view,
+                    scales_view,
+                    page_table,
+                    dirty_meta,
+                    values,
+                    2,
+                    out_idx,
+                    out_val,
+                    False,
+                    use_simd,
+                    use_batch,
+                )
+                # Row 0 (short) and Row 1 (dcount == 0) must not touch out_scores.
+                self.assertTrue(torch.all(out_val[0] == sentinel))
+                self.assertTrue(torch.all(out_val[1] == sentinel))
+                # Row 2 (compact dcount == 1) writes only [cutoff, worst_slot].
+                self.assertNotEqual(float(out_val[2, 0]), sentinel)
+                self.assertNotEqual(float(out_val[2, 1]), sentinel)
+                self.assertTrue(torch.all(out_val[2, 2:] == sentinel))
+                # Row 3 (dcount == 2) populates all topk scores.
+                self.assertTrue(torch.all(out_val[3] != sentinel))
+
+                merged = torch.full((4, topk), -99, dtype=torch.int32)
+                kernel.fp8_tail_merge(
+                    out_idx,
+                    out_val,
+                    dirty_meta,
+                    q_f32,
+                    w_f32,
+                    keys_view,
+                    scales_view,
+                    values,
+                    0,
+                    0,
+                    merged,
+                )
+                for r in range(4):
+                    length = int(lengths[r])
+                    if length <= topk:
+                        expected = list(range(length)) + [-1] * (topk - length)
+                        self.assertEqual(merged[r].tolist(), expected)
+                    else:
+                        scores = kernel.fp8_scores(
+                            q_f32[r],
+                            w_f32[r],
+                            keys_view,
+                            scales_view,
+                            page_table[r],
+                            length,
+                            values,
+                            1,
+                        )
+                        ref = torch.topk(scores, topk, largest=True).indices.tolist()
+                        self.assertEqual(sorted(merged[r].tolist()), sorted(ref))
+
+    def test_predict_index_query_narrow_wqkv_a_parity_and_fallback(self):
+        """Verify fused wqkv_a slices only :q_lora_rank rows without reading unused KV rows."""
+        import sglang.srt.models.deepseek_v4 as dsv4_mod
+        from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+        AttnCls = dsv4_mod.MQALayer
+        q_lora_rank = 256
+        head_dim = 128
+        hidden_size = 128
+        g = torch.Generator(device="cpu").manual_seed(20261219)
+
+        class _FakeLinear(SimpleNamespace):
+            def __call__(self, inp):
+                return self._call_fn(inp)
+
+        # 1. UnquantizedLinearMethod: exact parity and immunity to NaNs in KV rows.
+        unquant_method = UnquantizedLinearMethod()
+        w_full = torch.randn(
+            (q_lora_rank + head_dim, hidden_size), generator=g, dtype=torch.float32
+        )
+        wqkv_unquant = _FakeLinear(
+            weight=torch.nn.Parameter(w_full.clone(), requires_grad=False),
+            bias=None,
+            quant_method=unquant_method,
+            params_dtype=torch.float32,
+            orig_dtype=torch.float32,
+            input_size_per_partition=hidden_size,
+            output_size_per_partition=q_lora_rank + head_dim,
+            small_m_tiled_weight=None,
+            small_m_rowmajor=False,
+        )
+        wqkv_unquant._call_fn = lambda inp: (
+            unquant_method.apply(wqkv_unquant, inp, None),
+            None,
+        )
+
+        attn = SimpleNamespace(
+            fuse_wqa_wkv=True,
+            q_lora_rank=q_lora_rank,
+            wqkv_a=wqkv_unquant,
+            _normalize_q_lora=lambda q: (q * 0.5, q * 0.5),
+            indexer=SimpleNamespace(
+                compute_weights=lambda inp, skip_scale=True: inp[:, :4],
+                compute_q=lambda ql, pos, w: (ql + pos.unsqueeze(-1).float(), w),
+            ),
+        )
+        attn._build_narrow_wqkv_q_view = AttnCls._build_narrow_wqkv_q_view.__get__(attn)
+        attn._predict_q_a_fused = AttnCls._predict_q_a_fused.__get__(attn)
+        attn.predict_index_query = AttnCls.predict_index_query.__get__(attn)
+
+        x = torch.randn((3, hidden_size), generator=g, dtype=torch.float32)
+        pos = torch.tensor([10, 20, 30])
+        with (
+            patch.object(dsv4_mod, "_is_hip", False),
+            patch.object(dsv4_mod, "_is_npu", False),
+            patch.object(dsv4_mod, "_is_xpu", False),
+            patch("sglang.srt.utils.use_intel_amx_backend", return_value=False),
+        ):
+            view = attn._build_narrow_wqkv_q_view()
+            self.assertIsNotNone(view)
+            self.assertEqual(tuple(view.weight.shape), (q_lora_rank, hidden_size))
+            self.assertEqual(view.weight.data_ptr(), wqkv_unquant.weight.data_ptr())
+
+            ref_q = torch.nn.functional.linear(x, w_full[:q_lora_rank])
+            out_q, out_w = attn.predict_index_query(x, pos)
+            self.assertTrue(
+                torch.allclose(out_q, ref_q * 0.5 + pos.unsqueeze(-1).float())
+            )
+            self.assertTrue(torch.equal(out_w, x[:, :4]))
+
+            # Poisoning unused KV rows must not affect the narrow projection!
+            wqkv_unquant.weight.data[q_lora_rank:].fill_(float("nan"))
+            out_q_poisoned, _ = attn.predict_index_query(x, pos)
+            self.assertFalse(torch.isnan(out_q_poisoned).any())
+            self.assertTrue(torch.equal(out_q, out_q_poisoned))
+
+            # 2. Fp8LinearMethod (block_quant=[128, 128]) slice & scale attr preservation.
+            fp8_cfg = Fp8Config(
+                is_checkpoint_fp8_serialized=True,
+                activation_scheme="dynamic",
+                weight_block_size=[128, 128],
+            )
+            fp8_method = Fp8LinearMethod(fp8_cfg)
+            fp8_method.use_marlin = False
+            fp8_method.use_mxfp8 = False
+            fp8_method.block_fp8_as_mxfp8 = False
+            seen_shapes: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+
+            def fake_fp8_apply(layer_arg, inp, bias=None):
+                del bias
+                seen_shapes.append(
+                    (
+                        tuple(layer_arg.weight.shape),
+                        tuple(layer_arg.weight_scale_inv.shape),
+                    )
+                )
+                self.assertTrue(getattr(layer_arg.weight_scale_inv, "power_of_two"))
+                return inp.new_zeros((inp.shape[0], layer_arg.weight.shape[0]))
+
+            fp8_method.apply = fake_fp8_apply
+            fp8_w = torch.zeros(
+                (q_lora_rank + head_dim, hidden_size), dtype=torch.uint8
+            )
+            fp8_s = torch.ones((3, 1), dtype=torch.float32)
+            fp8_s.power_of_two = True
+            wqkv_fp8 = _FakeLinear(
+                weight=torch.nn.Parameter(fp8_w, requires_grad=False),
+                weight_scale_inv=torch.nn.Parameter(fp8_s, requires_grad=False),
+                bias=None,
+                quant_method=fp8_method,
+                params_dtype=torch.bfloat16,
+                orig_dtype=torch.bfloat16,
+                input_size_per_partition=hidden_size,
+                output_size_per_partition=q_lora_rank + head_dim,
+                block_fp8_mxfp8_ready=False,
+                aiter_bpreshuffled=False,
+            )
+            wqkv_fp8.weight_scale_inv.power_of_two = True
+            attn.wqkv_a = wqkv_fp8
+            _ = attn._predict_q_a_fused(x)
+            self.assertEqual(seen_shapes, [((q_lora_rank, hidden_size), (2, 1))])
+
+            # 3. Fallback when weight layout is preshuffled.
+            wqkv_fp8.aiter_bpreshuffled = True
+            wqkv_fp8._call_fn = lambda inp: (
+                torch.ones((inp.shape[0], q_lora_rank + head_dim)),
+                None,
+            )
+            fallback_out = attn._predict_q_a_fused(x)
+            self.assertEqual(tuple(fallback_out.shape), (3, q_lora_rank))
+            self.assertTrue(torch.all(fallback_out == 1.0))
+
+    def test_select_rank_physical_cpus_and_live_worker_pinning(self):
+        """Verify NUMA physical-core partitioning, live sched_getcpu() pinning, and parallel dequant."""
+        from sglang.srt.layers.attention.dsv4.cpu_indexer import (
+            _select_rank_physical_cpus,
+        )
+
+        # 1. Synthetic dual-socket 2x44-core Sapphire Rapids topology (176 logical CPUs).
+        with TemporaryDirectory() as tmp:
+            cpu_root = Path(tmp)
+            for core in range(88):
+                sib = core + 88
+                text = f"{core},{sib}\n"
+                for c in (core, sib):
+                    topo = cpu_root / f"cpu{c}" / "topology"
+                    topo.mkdir(parents=True, exist_ok=True)
+                    (topo / "thread_siblings_list").write_text(text)
+
+            all_cpus = set(range(176))
+            numa0 = set(range(0, 44)) | set(range(88, 132))
+            numa1 = set(range(44, 88)) | set(range(132, 176))
+
+            assigned_0 = [
+                _select_rank_physical_cpus(
+                    all_cpus,
+                    num_threads=11,
+                    rank_in_group=r,
+                    group_world=4,
+                    numa_cpus=numa0,
+                    cpu_root=cpu_root,
+                )
+                for r in range(4)
+            ]
+            self.assertEqual(
+                assigned_0,
+                [
+                    list(range(0, 11)),
+                    list(range(11, 22)),
+                    list(range(22, 33)),
+                    list(range(33, 44)),
+                ],
+            )
+            assigned_1 = [
+                _select_rank_physical_cpus(
+                    all_cpus,
+                    num_threads=11,
+                    rank_in_group=r,
+                    group_world=4,
+                    numa_cpus=numa1,
+                    cpu_root=cpu_root,
+                )
+                for r in range(4)
+            ]
+            self.assertEqual(
+                assigned_1,
+                [
+                    list(range(44, 55)),
+                    list(range(55, 66)),
+                    list(range(66, 77)),
+                    list(range(77, 88)),
+                ],
+            )
+            # Insufficient cores -> safe empty fallback.
+            self.assertEqual(
+                _select_rank_physical_cpus(
+                    set(range(8)),
+                    num_threads=4,
+                    rank_in_group=0,
+                    group_world=4,
+                    cpu_root=cpu_root,
+                ),
+                [],
+            )
+
+        # 2. Live C4MailboxWorker Linux sched_setaffinity + sched_getcpu() + parallel FP8/FP4 dequant.
+        if not hasattr(os, "sched_getaffinity"):
+            return
+        avail = sorted(os.sched_getaffinity(0))
+        if len(avail) < 2:
+            return
+        target_pair = [avail[-1], avail[0]]
+
+        kernel = _cpu_kernel(amx=False)
+        page_size = 64
+        heads = 64
+        topk = 16
+        local_rows = 4
+        num_pages = 12
+        g = torch.Generator(device="cpu").manual_seed(20261220)
+
+        for fp4 in (False, True):
+            key_cols = 64 if fp4 else 128
+            raw_k = torch.randint(
+                0,
+                254,
+                (num_pages, page_size * key_cols),
+                generator=g,
+                dtype=torch.uint8,
+            )
+            if not fp4:
+                raw_k = torch.where((raw_k & 0x7F) == 0x7F, raw_k - 1, raw_k)
+                raw_s = (
+                    torch.rand((num_pages, page_size), generator=g, dtype=torch.float32)
+                    + 0.25
+                ).view(torch.uint8)
+            else:
+                raw_s = torch.randint(
+                    124,
+                    130,
+                    (num_pages, page_size * 4),
+                    generator=g,
+                    dtype=torch.uint8,
+                )
+            payload = torch.cat([raw_k, raw_s.reshape(num_pages, page_size * 4)], dim=1)
+            keys_view, scales_view = index_key_views(
+                payload, None, page_size, fp4, False
+            )
+            values = _value_table(None if fp4 else FP8_DTYPE)
+
+            worker = kernel.C4MailboxWorker()
+            try:
+                plan = kernel.C4MailboxPlan(1, local_rows, topk, heads, page_size, fp4)
+                ctrl = torch.zeros((8,), dtype=torch.int64)
+                sync = torch.zeros((1, 16), dtype=torch.int64)
+                dirty = torch.zeros((local_rows, 12), dtype=torch.int32)
+                plan.bind_control(ctrl, sync, dirty)
+
+                # Span 10 pages (640 slots >= 512 slots -> 2-thread OpenMP team + paged prefetch).
+                pt = torch.tensor(
+                    [
+                        [1, 3, 5, 7, 9, 2, 4, 6, 8, 10],
+                        [2, 4, 6, 8, 10, 1, 3, 5, 7, 9],
+                        [10, 9, 8, 7, 6, 5, 4, 3, 2, 1],
+                        [5, 1, 9, 3, 7, 2, 8, 4, 10, 6],
+                    ],
+                    dtype=torch.int32,
+                )
+                lengths = torch.tensor([600, 580, 620, 590], dtype=torch.int32)
+                q_u8 = torch.randint(
+                    0,
+                    120,
+                    (local_rows, heads, key_cols),
+                    generator=g,
+                    dtype=torch.uint8,
+                )
+                qs_u8 = (
+                    torch.randint(
+                        125,
+                        129,
+                        (local_rows, heads, 4),
+                        generator=g,
+                        dtype=torch.uint8,
+                    )
+                    if fp4
+                    else None
+                )
+                w_bf16 = (
+                    torch.rand((local_rows, heads), generator=g, dtype=torch.float32)
+                    + 0.1
+                ).to(torch.bfloat16)
+                out_idx = torch.empty((local_rows, topk), dtype=torch.int32)
+                out_val = torch.empty((local_rows, topk), dtype=torch.float32)
+                plan.configure_layer(
+                    0,
+                    0,
+                    keys_view,
+                    scales_view,
+                    values,
+                    1.0,
+                    False,
+                    q_u8,
+                    qs_u8,
+                    w_bf16,
+                    out_idx,
+                    out_val,
+                )
+
+                worker.set_core_affinity(target_pair)
+                self.assertEqual(worker.pinned_cores(), target_pair)
+                has_scored = kernel.build_dirty_meta(
+                    pt, lengths, None, page_size, topk, 0, local_rows, dirty
+                )
+                self.assertTrue(has_scored)
+                seq = worker.allocate_step_seq()
+                ctrl[0] = seq
+                ctrl[2] = 1
+                sync[0, 0] = seq
+                worker.kick_plan(plan, seq, pt, 2, False, True, True, 0, 0, False)
+                worker.wait_step(seq)
+                self.assertEqual(worker.observed_cpus(), target_pair)
+
+                # Clear affinity and re-run to verify restoration and output parity.
+                worker.set_core_affinity([])
+                self.assertEqual(worker.pinned_cores(), [])
+                seq2 = worker.allocate_step_seq()
+                ctrl[0] = seq2
+                ctrl[2] = 1
+                sync[0, 0] = seq2
+                worker.kick_plan(plan, seq2, pt, 2, False, True, True, 0, 0, False)
+                worker.wait_step(seq2)
+
+                q_ref = (q_u8, qs_u8) if fp4 else q_u8.view(FP8_DTYPE)
+                ref = cpu_index_topk(
+                    q_ref,
+                    w_bf16,
+                    (payload, None),
+                    pt,
+                    lengths.tolist(),
+                    (local_rows, topk),
+                    page_size=page_size,
+                    fp8_dtype=FP8_DTYPE,
+                    preshuffle=False,
+                    weight_scale=1.0,
+                    use_avx512_topk=True,
+                )
+                self.assertEqual(
+                    out_idx.sort(dim=-1).values.tolist(),
+                    ref.sort(dim=-1).values.tolist(),
+                )
+            finally:
+                worker.close()
 
 
 if __name__ == "__main__":

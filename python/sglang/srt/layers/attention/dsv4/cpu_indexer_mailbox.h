@@ -95,17 +95,23 @@ inline bool score_pos_better(float score_a, int32_t pos_a, float score_b,
 
 // Exactly one live candidate can replace at most the worst historical
 // winner. Store its score and slot in the first two floats of the row.
-inline void compact_worst(const int32_t *idx, float *scores, int64_t k) {
+inline void compact_worst_from_src(const int32_t *idx, const float *src_scores,
+                                   float *dst_scores, int64_t k) {
   int64_t worst = 0;
   for (int64_t j = 1; j < k; ++j)
-    if (score_pos_better(scores[worst], idx[worst], scores[j], idx[j]))
+    if (score_pos_better(src_scores[worst], idx[worst], src_scores[j], idx[j]))
       worst = j;
-  scores[0] = scores[worst];
-  scores[1] = static_cast<float>(worst);
+  dst_scores[0] = src_scores[worst];
+  dst_scores[1] = static_cast<float>(worst);
+}
+
+inline void compact_worst(const int32_t *idx, float *scores, int64_t k) {
+  compact_worst_from_src(idx, scores, scores, k);
 }
 
 inline void portable_topk_with_scores(const float *scores, int64_t n, int64_t k,
-                                      int32_t *out_idx, float *out_scores) {
+                                      int32_t *out_idx, float *out_scores,
+                                      bool compact = false) {
   static thread_local std::vector<std::pair<float, int32_t>> items;
   items.resize(n);
   for (int64_t i = 0; i < n; ++i)
@@ -116,9 +122,23 @@ inline void portable_topk_with_scores(const float *scores, int64_t n, int64_t k,
   };
   if (k < n)
     std::nth_element(items.begin(), items.begin() + k, items.end(), cmp);
+  if (compact && out_scores) {
+    int64_t worst = 0;
+    out_idx[0] = items[0].second;
+    for (int64_t j = 1; j < k; ++j) {
+      out_idx[j] = items[j].second;
+      if (score_pos_better(items[worst].first, items[worst].second,
+                           items[j].first, items[j].second))
+        worst = j;
+    }
+    out_scores[0] = items[worst].first;
+    out_scores[1] = static_cast<float>(worst);
+    return;
+  }
   for (int64_t j = 0; j < k; ++j) {
     out_idx[j] = items[j].second;
-    out_scores[j] = items[j].first;
+    if (out_scores)
+      out_scores[j] = items[j].first;
   }
 }
 

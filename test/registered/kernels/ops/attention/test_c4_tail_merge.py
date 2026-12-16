@@ -62,24 +62,26 @@ class TestC4TailMergeKernel(CustomTestCase):
 
             site_pkgs = Path(torch.__file__).resolve().parent.parent
             cudart_candidates = sorted(site_pkgs.glob("nvidia/*/lib/libcudart.so*"))
-            ca = CompileArch.for_capability(9, 0)
-            with (
-                TemporaryDirectory() as tmp,
-                patch.object(jit_loader, "resolve_compile_arch", return_value=ca),
-            ):
-                extra_ldflags = []
-                if cudart_candidates:
-                    cu_so = cudart_candidates[0]
-                    (Path(tmp) / "libcudart.so").symlink_to(cu_so)
-                    extra_ldflags = [f"-L{tmp}", f"-Wl,-rpath,{cu_so.parent}"]
-                mod = load_jit(
-                    f"test_c4_tail_merge_all_{ca.target_name}",
-                    cuda_files=["attention/c4_tail_merge.cuh"],
-                    cuda_wrappers=wrappers,
-                    extra_ldflags=extra_ldflags,
-                )
-                self.assertTrue(hasattr(mod, "publish_q_ready"))
-                self.assertTrue(hasattr(mod, f"run_{idx - 1}"))
+            for major, minor in ((8, 0), (9, 0)):
+                ca = CompileArch.for_capability(major, minor)
+                with (
+                    TemporaryDirectory() as tmp,
+                    patch.object(jit_loader, "resolve_compile_arch", return_value=ca),
+                ):
+                    extra_ldflags = []
+                    if cudart_candidates:
+                        cu_so = cudart_candidates[0]
+                        (Path(tmp) / "libcudart.so").symlink_to(cu_so)
+                        extra_ldflags = [f"-L{tmp}", f"-Wl,-rpath,{cu_so.parent}"]
+                    mod = load_jit(
+                        f"test_c4_tail_merge_all_{ca.target_name}",
+                        cuda_files=["attention/c4_tail_merge.cuh"],
+                        cuda_wrappers=wrappers,
+                        extra_ldflags=extra_ldflags,
+                    )
+                    self.assertTrue(hasattr(mod, "publish_q_ready"))
+                    self.assertTrue(hasattr(mod, "stage_prefetch"))
+                    self.assertTrue(hasattr(mod, f"run_{idx - 1}"))
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_fp8_and_fp4_mailbox_tail_merge_parity(self):
@@ -90,9 +92,8 @@ class TestC4TailMergeKernel(CustomTestCase):
         num_pages = 8
         local_rows = 4
         heads = 32
-        topk = 8
 
-        for is_fp4 in (False, True):
+        for topk, is_fp4 in ((8, False), (8, True), (7, False), (7, True)):
             for preshuffle in (False, True) if not is_fp4 else (False,):
                 for w_dtype in (torch.float32, torch.bfloat16):
                     page_bytes = page_size * (68 if is_fp4 else 132)

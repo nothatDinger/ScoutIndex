@@ -17,6 +17,10 @@
 #define SGLANG_INDEXER_AVX512 1
 #endif
 
+#ifdef __linux__
+#include <sched.h>
+#endif
+
 #include "cpu_indexer_topk.h"
 #ifdef SGLANG_BUILD_C4_AMX
 #include "cpu_indexer_amx.h"
@@ -27,6 +31,55 @@
 namespace {
 constexpr int kHeadDim = 128;
 constexpr int kTile = 16;
+
+struct AffinityPlan {
+  const int *cores = nullptr;
+  int num_cores = 0;
+  uint64_t epoch = 0;
+  int *observed_cpus = nullptr;
+  int observed_capacity = 0;
+#ifdef __linux__
+  const cpu_set_t *restore_mask = nullptr;
+  bool has_restore = false;
+#endif
+};
+
+inline void apply_thread_affinity(const AffinityPlan *plan, int omp_rank) {
+#ifdef __linux__
+  if (!plan || plan->epoch == 0)
+    return;
+  static thread_local uint64_t tl_epoch = 0;
+  static thread_local int tl_cpu = -2;
+  if (plan->cores && omp_rank >= 0 && omp_rank < plan->num_cores) {
+    const int cpu = plan->cores[omp_rank];
+    if (tl_epoch != plan->epoch || tl_cpu != cpu) {
+      if (cpu >= 0 && cpu < CPU_SETSIZE) {
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        CPU_SET(cpu, &mask);
+        if (sched_setaffinity(0, sizeof(mask), &mask) == 0) {
+          tl_epoch = plan->epoch;
+          tl_cpu = cpu;
+        }
+      }
+    }
+  } else if (tl_cpu >= 0 && plan->has_restore && plan->restore_mask) {
+    if (sched_setaffinity(0, sizeof(*plan->restore_mask), plan->restore_mask) ==
+        0) {
+      tl_epoch = plan->epoch;
+      tl_cpu = -1;
+    }
+  }
+  if (plan->observed_cpus && omp_rank >= 0 &&
+      omp_rank < plan->observed_capacity) {
+    __atomic_store_n(&plan->observed_cpus[omp_rank], sched_getcpu(),
+                     __ATOMIC_RELAXED);
+  }
+#else
+  (void)plan;
+  (void)omp_rank;
+#endif
+}
 
 inline bool is_dirty_pos(int64_t pos, const int32_t *dirty_pairs,
                          int32_t dirty_count) {
@@ -205,12 +258,37 @@ void score_tiles(const float *q, const float *w, const Keys &k, const Scales &s,
     else
       return 1.0f;
   };
+#ifdef SGLANG_INDEXER_AVX512
+  const bool contig_tile = k.stride(2) == (FP4 ? 64 : 128);
+  const int64_t end_pos = std::min<int64_t>(end * kTile, length);
+#endif
   for (int64_t start = begin * kTile; start < end * kTile && start < length;
        start += stride) {
     const int64_t span_end = std::min(start + stride, length);
     const bool span_has_dirty = dirty_count > 0 && span_end > dirty_pairs[0] &&
                                 start <= dirty_pairs[2 * (dirty_count - 1)];
 #ifdef SGLANG_INDEXER_AVX512
+    if (stride == kTile) {
+      const int64_t pf_pos = start + 2 * kTile;
+      if (pf_pos < end_pos) {
+        const int pf_page = table[pf_pos / page_size];
+        const int pf_tile_in_page = (pf_pos % page_size) / kTile;
+        const auto pf_k = k[pf_page][pf_tile_in_page];
+        const auto pf_s = s[pf_page][pf_tile_in_page];
+        _mm_prefetch(reinterpret_cast<const char *>(pf_s[0].data()),
+                     _MM_HINT_T0);
+        if (contig_tile) {
+          const char *base = reinterpret_cast<const char *>(pf_k[0][0].data());
+          for (int off = 0; off < (FP4 ? 1024 : 2048); off += 64)
+            _mm_prefetch(base + off, _MM_HINT_T1);
+        } else {
+          for (int g = 0; g < groups; ++g)
+            for (int t = 0; t < kTile; t += 4)
+              _mm_prefetch(reinterpret_cast<const char *>(pf_k[t][g].data()),
+                           _MM_HINT_T1);
+        }
+      }
+    }
     if (stride == kTile && length - start >= kTile) {
       alignas(64) float tile[kTile][kHeadDim];
       float factors[kTile];
@@ -482,7 +560,8 @@ hist_topk_raw(const float *q_all, const float *w_all, const at::Tensor &keys,
               int num_threads, bool try_amx, bool use_simd, bool use_batch,
               int32_t num_init_tokens, int32_t num_local_tokens, bool profile,
               bool &amx_disabled_sticky, int32_t *out_indices,
-              float *out_scores, std::vector<float> &logits_scratch) {
+              float *out_scores, std::vector<float> &logits_scratch,
+              const AffinityPlan *affinity = nullptr) {
   using Scale = ScaleType<FP4>;
   HistRunMetrics metrics{};
   const auto table = pages.accessor<int32_t, 2>();
@@ -518,16 +597,11 @@ hist_topk_raw(const float *q_all, const float *w_all, const at::Tensor &keys,
     TORCH_CHECK(!meta[3] || (dcount == 1 && topk >= 2 && length > topk),
                 "invalid compact C4 history metadata");
     int32_t *row_idx = out_indices + lr * topk;
-    float *row_val = out_scores + lr * topk;
     if (length <= topk) {
-      for (int64_t j = 0; j < length; ++j) {
+      for (int64_t j = 0; j < length; ++j)
         row_idx[j] = static_cast<int32_t>(j);
-        row_val[j] = 0.0f;
-      }
-      for (int64_t j = length; j < topk; ++j) {
+      for (int64_t j = length; j < topk; ++j)
         row_idx[j] = -1;
-        row_val[j] = -std::numeric_limits<float>::infinity();
-      }
       continue;
     }
     check_pages(table[lr], length, page_size, num_pages);
@@ -568,6 +642,7 @@ hist_topk_raw(const float *q_all, const float *w_all, const at::Tensor &keys,
 #endif
 #pragma omp parallel num_threads(workers) if (workers > 1)
       {
+        apply_thread_affinity(affinity, omp_get_thread_num());
 #ifdef SGLANG_INDEXER_AMX
         bool worker_ok = true;
         if (with_amx) {
@@ -620,16 +695,20 @@ hist_topk_raw(const float *q_all, const float *w_all, const at::Tensor &keys,
           for (int64_t i = 0; i < count; ++i) {
             const auto [row, clean_len] = fast_batch[i];
             const auto offset = offsets[i] * kTile;
+            const int32_t *rmeta = dirty_meta_base + row * dirty_stride;
+            const bool need_scores = rmeta[1] > 0;
+            const bool compact = rmeta[3] == 1;
             int32_t *dst_idx = out_indices + row * topk;
-            float *dst_val = out_scores + row * topk;
-            const bool compact = dirty_meta_base[row * dirty_stride + 3] == 1;
+            float *dst_val = need_scores ? (out_scores + row * topk) : nullptr;
             if (clean_len == topk) {
               for (int64_t j = 0; j < topk; ++j) {
                 dst_idx[j] = static_cast<int32_t>(j);
-                dst_val[j] = scores[offset + j];
+                if (dst_val && !compact)
+                  dst_val[j] = scores[offset + j];
               }
-              if (compact)
-                c4_mailbox::compact_worst(dst_idx, dst_val, topk);
+              if (compact && dst_val)
+                c4_mailbox::compact_worst_from_src(dst_idx, scores + offset,
+                                                   dst_val, topk);
               selected[i] = 2;
             } else if (simd) {
               selected[i] =
@@ -650,12 +729,11 @@ hist_topk_raw(const float *q_all, const float *w_all, const at::Tensor &keys,
           metrics.avx512_topk_rows += 1;
         } else if (selected[i] == 0) {
           const auto [row, clean_len] = fast_batch[i];
+          const int32_t *rmeta = dirty_meta_base + row * dirty_stride;
+          float *dst_val = (rmeta[1] > 0) ? (out_scores + row * topk) : nullptr;
           c4_mailbox::portable_topk_with_scores(
               scores + offsets[i] * kTile, clean_len, topk,
-              out_indices + row * topk, out_scores + row * topk);
-          if (dirty_meta_base[row * dirty_stride + 3] == 1)
-            c4_mailbox::compact_worst(out_indices + row * topk,
-                                      out_scores + row * topk, topk);
+              out_indices + row * topk, dst_val, rmeta[3] == 1);
         }
       }
       if (profile) {
@@ -716,8 +794,10 @@ hist_topk_raw(const float *q_all, const float *w_all, const at::Tensor &keys,
 #ifdef SGLANG_INDEXER_AMX
     if (allow_amx) {
       try {
-        c4_amx::run<FP4>(q_row, w_row, k, s, table[lr], eval_len, heads, lut,
-                         workers, scores, dpairs, eff_dcount);
+        c4_amx::run_with_pin<FP4>(
+            q_row, w_row, k, s, table[lr], eval_len, heads, lut, workers,
+            scores, dpairs, eff_dcount,
+            [affinity](int r) { apply_thread_affinity(affinity, r); });
         row_scored = true;
         metrics.used_amx = true;
       } catch (const c4_amx::Unavailable &) {
@@ -732,6 +812,7 @@ hist_topk_raw(const float *q_all, const float *w_all, const at::Tensor &keys,
 #pragma omp parallel num_threads(workers) if (workers > 1)
       {
         const int rank = omp_get_thread_num(), team = omp_get_num_threads();
+        apply_thread_affinity(affinity, rank);
         score_tiles<FP4>(q_row, w_row, k, s, table[lr], eval_len, heads, lut,
                          scores, tiles * rank / team, tiles * (rank + 1) / team,
                          dpairs, eff_dcount);
@@ -757,24 +838,35 @@ hist_topk_raw(const float *q_all, const float *w_all, const at::Tensor &keys,
     }
 
     int32_t *dst_idx = out_indices + lr * topk;
-    float *dst_val = out_scores + lr * topk;
+    float *dst_val = (dcount > 0) ? (out_scores + lr * topk) : nullptr;
+    const bool compact = meta[3] == 1;
     if (eff_dcount == 0) {
       if (eval_len <= topk) {
         for (int64_t j = 0; j < eval_len; ++j) {
           dst_idx[j] = static_cast<int32_t>(j);
-          dst_val[j] = scores[j];
+          if (dst_val && !compact)
+            dst_val[j] = scores[j];
         }
         for (int64_t j = eval_len; j < topk; ++j) {
           dst_idx[j] = -1;
-          dst_val[j] = -std::numeric_limits<float>::infinity();
+          if (dst_val && !compact)
+            dst_val[j] = -std::numeric_limits<float>::infinity();
+        }
+        if (compact && dst_val) {
+          if (eval_len == topk) {
+            c4_mailbox::compact_worst_from_src(dst_idx, scores, dst_val, topk);
+          } else {
+            dst_val[0] = -std::numeric_limits<float>::infinity();
+            dst_val[1] = static_cast<float>(eval_len);
+          }
         }
       } else if (simd && c4_topk::select(scores, eval_len, topk,
                                          c4_topk::workspace(eval_len), dst_idx,
-                                         dst_val)) {
+                                         dst_val, compact)) {
         metrics.avx512_topk_rows += 1;
       } else {
         c4_mailbox::portable_topk_with_scores(scores, eval_len, topk, dst_idx,
-                                              dst_val);
+                                              dst_val, compact);
       }
     } else {
       const int64_t clean_len = eval_len - eff_dcount;
@@ -794,26 +886,36 @@ hist_topk_raw(const float *q_all, const float *w_all, const at::Tensor &keys,
       if (ci <= topk) {
         for (int64_t j = 0; j < ci; ++j) {
           dst_idx[j] = clean_pos[j];
-          dst_val[j] = clean_scores[j];
+          if (dst_val && !compact)
+            dst_val[j] = clean_scores[j];
         }
         for (int64_t j = ci; j < topk; ++j) {
           dst_idx[j] = -1;
-          dst_val[j] = -std::numeric_limits<float>::infinity();
+          if (dst_val && !compact)
+            dst_val[j] = -std::numeric_limits<float>::infinity();
+        }
+        if (compact && dst_val) {
+          if (ci == topk) {
+            c4_mailbox::compact_worst_from_src(dst_idx, clean_scores.data(),
+                                               dst_val, topk);
+          } else {
+            dst_val[0] = -std::numeric_limits<float>::infinity();
+            dst_val[1] = static_cast<float>(ci);
+          }
         }
       } else {
         if (simd && c4_topk::select(clean_scores.data(), ci, topk,
-                                    c4_topk::workspace(ci), dst_idx, dst_val)) {
+                                    c4_topk::workspace(ci), dst_idx, dst_val,
+                                    compact)) {
           metrics.avx512_topk_rows += 1;
         } else {
           c4_mailbox::portable_topk_with_scores(clean_scores.data(), ci, topk,
-                                                dst_idx, dst_val);
+                                                dst_idx, dst_val, compact);
         }
         for (int64_t j = 0; j < topk; ++j)
           dst_idx[j] = clean_pos[dst_idx[j]];
       }
     }
-    if (meta[3] == 1)
-      c4_mailbox::compact_worst(dst_idx, dst_val, topk);
     if (profile) {
       metrics.select_ms +=
           std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
@@ -1149,6 +1251,7 @@ stats_to_pylist(const std::vector<c4_mailbox::LayerHostStats> &snap) {
 class C4MailboxWorker {
 public:
   C4MailboxWorker() {
+    init_restore_affinity();
     worker_ = std::thread([this] { worker_loop(); });
   }
 
@@ -1158,10 +1261,35 @@ public:
             num_layers, local_rows, topk, heads, page_size, fp4)),
         q_buf_(local_rows * heads * kHeadDim, 0.0f),
         w_buf_(local_rows * heads, 0.0f) {
+    init_restore_affinity();
     worker_ = std::thread([this] { worker_loop(); });
   }
 
   ~C4MailboxWorker() { close(); }
+
+  void set_core_affinity(const std::vector<int> &cores) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (cores == pinned_cores_)
+      return;
+    pinned_cores_ = cores;
+    ++affinity_epoch_;
+  }
+
+  std::vector<int> pinned_cores() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return pinned_cores_;
+  }
+
+  std::vector<int> observed_cpus() {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<int> out;
+    out.reserve(observed_cpus_.size());
+    for (int v : observed_cpus_) {
+      if (v >= 0)
+        out.push_back(v);
+    }
+    return out;
+  }
 
   void close() {
     {
@@ -1240,6 +1368,8 @@ public:
       step_cfg_.num_init_tokens = num_init_tokens;
       step_cfg_.num_local_tokens = num_local_tokens;
       step_cfg_.record_timing = record_timing;
+      step_cfg_.pinned_cores = pinned_cores_;
+      step_cfg_.affinity_epoch = affinity_epoch_;
       active_ctrl_ptr_ = plan->step_ctrl_ptr_;
       pending_step_seq_ = step_seq;
     }
@@ -1301,11 +1431,22 @@ private:
     int num_init_tokens = 0;
     int num_local_tokens = 0;
     bool record_timing = false;
+    std::vector<int> pinned_cores;
+    uint64_t affinity_epoch = 0;
   };
+
+  void init_restore_affinity() {
+#ifdef __linux__
+    CPU_ZERO(&initial_affinity_mask_);
+    has_restore_affinity_ = sched_getaffinity(0, sizeof(initial_affinity_mask_),
+                                              &initial_affinity_mask_) == 0;
+#endif
+  }
 
   void dequantize_layer_inputs(const C4MailboxPlan &plan,
                                const C4MailboxPlan::LayerSlot &lay,
-                               const std::vector<int64_t> &scored_rows) {
+                               const std::vector<int64_t> &scored_rows,
+                               int workers, const AffinityPlan *affinity) {
     const int heads = plan.heads_;
     const bool fp4 = plan.fp4_;
     const float *lut = lay.values.const_data_ptr<float>();
@@ -1319,54 +1460,70 @@ private:
                              ? lay.in_weights.const_data_ptr<float>()
                              : nullptr;
     const uint16_t *w_u16 =
-        w_dtype != at::kFloat
+        w_dtype == at::kBFloat16
             ? static_cast<const uint16_t *>(lay.in_weights.const_data_ptr())
             : nullptr;
+    const at::Half *w_f16 = (w_dtype != at::kFloat && w_dtype != at::kBFloat16)
+                                ? lay.in_weights.const_data_ptr<at::Half>()
+                                : nullptr;
     const float w_scale = lay.split_scales ? lay.weight_scale : 1.0f;
+    const int64_t n_rows = static_cast<int64_t>(scored_rows.size());
+    const int64_t total_heads = n_rows * heads;
+    const bool par_deq = workers > 1 && total_heads >= 64;
 
-    for (int64_t lr : scored_rows) {
-      float *q_dst = q_buf_.data() + lr * heads * kHeadDim;
-      if (fp4) {
-        const uint8_t *q_src = q_bytes + lr * heads * 64;
-        const uint8_t *s_src = qs_bytes + lr * heads * 4;
-        for (int64_t h = 0; h < heads; ++h) {
+#pragma omp parallel num_threads(workers) if (par_deq)
+    {
+      apply_thread_affinity(affinity, omp_get_thread_num());
+#pragma omp for schedule(static)
+      for (int64_t rh = 0; rh < total_heads; ++rh) {
+        const int64_t lr = scored_rows[rh / heads];
+        const int64_t h = rh % heads;
+        float *q_head = q_buf_.data() + (lr * heads + h) * kHeadDim;
+        if (fp4) {
+          const uint8_t *q_src = q_bytes + (lr * heads + h) * 64;
+          const uint8_t *s_src = qs_bytes + (lr * heads + h) * 4;
           for (int g = 0; g < 4; ++g) {
-            const float sc = c4_mailbox::e8m0_to_f32(s_src[h * 4 + g]);
-            const uint8_t *grp = q_src + h * 64 + g * 16;
-            float *out_g = q_dst + h * kHeadDim + g * 32;
+            const float sc = c4_mailbox::e8m0_to_f32(s_src[g]);
+            const uint8_t *grp = q_src + g * 16;
+            float *out_g = q_head + g * 32;
             for (int j = 0; j < 16; ++j) {
               const uint8_t b = grp[j];
               out_g[2 * j] = lut[b & 15] * sc;
               out_g[2 * j + 1] = lut[b >> 4] * sc;
             }
           }
+        } else {
+          const uint8_t *q_src = q_bytes + (lr * heads + h) * kHeadDim;
+          for (int idx = 0; idx < kHeadDim; idx += 4) {
+            q_head[idx] = lut[q_src[idx]];
+            q_head[idx + 1] = lut[q_src[idx + 1]];
+            q_head[idx + 2] = lut[q_src[idx + 2]];
+            q_head[idx + 3] = lut[q_src[idx + 3]];
+          }
         }
-      } else {
-        const uint8_t *q_src = q_bytes + lr * heads * kHeadDim;
-        for (int64_t idx = 0; idx < heads * kHeadDim; ++idx)
-          q_dst[idx] = lut[q_src[idx]];
-      }
-
-      float *w_dst = w_buf_.data() + lr * heads;
-      if (w_dtype == at::kFloat) {
-        const float *src = w_f32 + lr * heads;
-        for (int64_t h = 0; h < heads; ++h)
-          w_dst[h] = src[h] * w_scale;
-      } else if (w_dtype == at::kBFloat16) {
-        const uint16_t *src = w_u16 + lr * heads;
-        for (int64_t h = 0; h < heads; ++h)
-          w_dst[h] = c4_mailbox::bf16_bits_to_f32(src[h]) * w_scale;
-      } else {
-        const at::Half *src =
-            lay.in_weights.const_data_ptr<at::Half>() + lr * heads;
-        for (int64_t h = 0; h < heads; ++h)
-          w_dst[h] = static_cast<float>(src[h]) * w_scale;
+        if (h == 0) {
+          float *w_dst = w_buf_.data() + lr * heads;
+          if (w_dtype == at::kFloat) {
+            const float *src = w_f32 + lr * heads;
+            for (int64_t wh = 0; wh < heads; ++wh)
+              w_dst[wh] = src[wh] * w_scale;
+          } else if (w_dtype == at::kBFloat16) {
+            const uint16_t *src = w_u16 + lr * heads;
+            for (int64_t wh = 0; wh < heads; ++wh)
+              w_dst[wh] = c4_mailbox::bf16_bits_to_f32(src[wh]) * w_scale;
+          } else {
+            const at::Half *src = w_f16 + lr * heads;
+            for (int64_t wh = 0; wh < heads; ++wh)
+              w_dst[wh] = static_cast<float>(src[wh]) * w_scale;
+          }
+        }
       }
     }
   }
 
   void worker_loop() {
     std::vector<int64_t> scored_rows;
+    std::vector<int> local_observed;
     while (true) {
       StepConfig cfg;
       {
@@ -1381,6 +1538,21 @@ private:
 
       C4MailboxPlan &plan = *cfg.plan;
       try {
+        local_observed.assign(static_cast<std::size_t>(cfg.num_threads), -1);
+        AffinityPlan aff_plan{};
+        aff_plan.epoch = cfg.affinity_epoch;
+        aff_plan.observed_cpus = local_observed.data();
+        aff_plan.observed_capacity = static_cast<int>(local_observed.size());
+        if (static_cast<int>(cfg.pinned_cores.size()) >= cfg.num_threads) {
+          aff_plan.cores = cfg.pinned_cores.data();
+          aff_plan.num_cores = cfg.num_threads;
+        }
+#ifdef __linux__
+        aff_plan.restore_mask = &initial_affinity_mask_;
+        aff_plan.has_restore = has_restore_affinity_;
+#endif
+        apply_thread_affinity(&aff_plan, 0);
+
         const std::size_t q_need =
             static_cast<std::size_t>(plan.local_rows_) * plan.heads_ * kHeadDim;
         const std::size_t w_need =
@@ -1401,6 +1573,7 @@ private:
             total_slots += length;
           }
         }
+        const int step_workers = team_size(cfg.num_threads, total_slots);
 
         for (int p = 0; p < plan.num_layers_; ++p) {
           const auto &lay = plan.layers_[p];
@@ -1414,20 +1587,14 @@ private:
 
           if (scored_rows.empty()) {
             int32_t *out_idx = lay.out_indices.data_ptr<int32_t>();
-            float *out_val = lay.out_scores.data_ptr<float>();
             for (int64_t lr = 0; lr < plan.local_rows_; ++lr) {
               const int32_t length =
                   plan.dirty_meta_ptr_[lr * plan.dirty_meta_stride_];
               int32_t *r_idx = out_idx + lr * plan.topk_;
-              float *r_val = out_val + lr * plan.topk_;
-              for (int64_t j = 0; j < length; ++j) {
+              for (int64_t j = 0; j < length; ++j)
                 r_idx[j] = static_cast<int32_t>(j);
-                r_val[j] = 0.0f;
-              }
-              for (int64_t j = length; j < plan.topk_; ++j) {
+              for (int64_t j = length; j < plan.topk_; ++j)
                 r_idx[j] = -1;
-                r_val[j] = -std::numeric_limits<float>::infinity();
-              }
             }
             if (cfg.record_timing)
               st.submit_ns = c4_mailbox::monotonic_ns();
@@ -1455,7 +1622,8 @@ private:
           }
           const Clock::time_point t_q_arrived = Clock::now();
 
-          dequantize_layer_inputs(plan, lay, scored_rows);
+          dequantize_layer_inputs(plan, lay, scored_rows, step_workers,
+                                  &aff_plan);
 
           bool amx_dis =
               __atomic_load_n(&amx_disabled_sticky_, __ATOMIC_ACQUIRE);
@@ -1469,7 +1637,7 @@ private:
                 cfg.use_amx, cfg.use_avx512_topk, cfg.use_batch,
                 cfg.num_init_tokens, cfg.num_local_tokens, cfg.record_timing,
                 amx_dis, lay.out_indices.data_ptr<int32_t>(),
-                lay.out_scores.data_ptr<float>(), logits_scratch_);
+                lay.out_scores.data_ptr<float>(), logits_scratch_, &aff_plan);
           } else {
             run_m = hist_topk_raw<false>(
                 q_buf_.data(), w_buf_.data(), lay.keys, lay.scales,
@@ -1479,7 +1647,7 @@ private:
                 cfg.use_amx, cfg.use_avx512_topk, cfg.use_batch,
                 cfg.num_init_tokens, cfg.num_local_tokens, cfg.record_timing,
                 amx_dis, lay.out_indices.data_ptr<int32_t>(),
-                lay.out_scores.data_ptr<float>(), logits_scratch_);
+                lay.out_scores.data_ptr<float>(), logits_scratch_, &aff_plan);
           }
           if (amx_dis)
             __atomic_store_n(&amx_disabled_sticky_, true, __ATOMIC_RELEASE);
@@ -1511,6 +1679,7 @@ private:
 
         {
           std::lock_guard<std::mutex> lk(mu_);
+          observed_cpus_ = local_observed;
           completed_step_seq_ = cfg.step_seq;
         }
         done_cv_.notify_all();
@@ -1542,6 +1711,13 @@ private:
   uint64_t *active_ctrl_ptr_ = nullptr;
   std::string worker_error_;
   StepConfig step_cfg_;
+  std::vector<int> pinned_cores_;
+  std::vector<int> observed_cpus_;
+  uint64_t affinity_epoch_ = 0;
+#ifdef __linux__
+  cpu_set_t initial_affinity_mask_{};
+  bool has_restore_affinity_ = false;
+#endif
 
   std::vector<float> q_buf_;
   std::vector<float> w_buf_;
@@ -1603,6 +1779,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def(pybind11::init<>())
       .def(pybind11::init<int, int, int, int, int, bool>(), "num_layers"_a,
            "local_rows"_a, "topk"_a, "heads"_a, "page_size"_a, "fp4"_a = false)
+      .def("set_core_affinity", &C4MailboxWorker::set_core_affinity, "cores"_a)
+      .def("pinned_cores", &C4MailboxWorker::pinned_cores)
+      .def("observed_cpus", &C4MailboxWorker::observed_cpus)
       .def("bind_control", &C4MailboxWorker::bind_control, "step_ctrl"_a,
            "mailbox_sync"_a, "dirty_meta"_a)
       .def("configure_layer", &C4MailboxWorker::configure_layer, "slot_idx"_a,

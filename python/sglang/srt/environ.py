@@ -2240,6 +2240,9 @@ class Envs:
     # scoring/selection. Both also work with the original FP32 scorer.
     SGLANG_DSV4_CPU_INDEXER_AVX512_TOPK = EnvBool(False)
     SGLANG_DSV4_CPU_INDEXER_BATCH = EnvBool(False)
+    # Pin per-rank C4 mailbox OpenMP worker threads to disjoint physical cores
+    # on the GPU's local NUMA node when enough physical cores are available.
+    SGLANG_DSV4_CPU_INDEXER_PIN_CORES = EnvBool(True)
     # Split eager CUDA prefill query rows across attention-TP workers when
     # the Flash C4 index cache lives in host memory.
     SGLANG_DSV4_HISPARSE_PREFILL_TP_SHARD = EnvBool(True)

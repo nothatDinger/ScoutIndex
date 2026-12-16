@@ -188,7 +188,25 @@ worker(const PackedQuery &packed, const float *weights, const Keys &keys,
        const int32_t *dirty_pairs = nullptr, int32_t dirty_count = 0) {
   _tile_loadconfig(&config);
   const int64_t tiles_per_page = keys.size(1);
+  const bool contig_tile = keys.stride(2) == (FP4 ? 64 : 128);
   for (int64_t tile = begin; tile < end; ++tile) {
+    const int64_t pf_tile = tile + 2;
+    if (pf_tile < end) {
+      const int pf_page = pages[pf_tile / tiles_per_page];
+      const auto pf_k = keys[pf_page][pf_tile % tiles_per_page];
+      const auto pf_s = scales[pf_page][pf_tile % tiles_per_page];
+      _mm_prefetch(reinterpret_cast<const char *>(pf_s[0].data()), _MM_HINT_T0);
+      if (contig_tile) {
+        const char *base = reinterpret_cast<const char *>(pf_k[0][0].data());
+        for (int off = 0; off < (FP4 ? 1024 : 2048); off += 64)
+          _mm_prefetch(base + off, _MM_HINT_T1);
+      } else {
+        for (int g = 0; g < (FP4 ? 4 : 8); ++g)
+          for (int t = 0; t < 16; t += 4)
+            _mm_prefetch(reinterpret_cast<const char *>(pf_k[t][g].data()),
+                         _MM_HINT_T1);
+      }
+    }
     const int page = pages[tile / tiles_per_page];
     const auto keys16 = keys[page][tile % tiles_per_page];
     const auto sf = scales[page][tile % tiles_per_page];
@@ -291,11 +309,12 @@ inline bool check_worker(std::string &failure) {
   return false;
 }
 
-template <bool FP4, class Keys, class Scales, class Pages>
-void run(const float *query, const float *weights, const Keys &keys,
-         const Scales &scales, const Pages &pages, int64_t length, int heads,
-         const float *lut, int workers, float *scores,
-         const int32_t *dirty_pairs = nullptr, int32_t dirty_count = 0) {
+template <bool FP4, class Keys, class Scales, class Pages, class PinFn>
+void run_with_pin(const float *query, const float *weights, const Keys &keys,
+                  const Scales &scales, const Pages &pages, int64_t length,
+                  int heads, const float *lut, int workers, float *scores,
+                  const int32_t *dirty_pairs, int32_t dirty_count,
+                  PinFn &&pin_fn) {
   PackedQuery packed;
   pack_query(packed, query, heads, lut, FP4);
   const int64_t tiles = (length + 15) / 16;
@@ -303,6 +322,7 @@ void run(const float *query, const float *weights, const Keys &keys,
 #pragma omp parallel num_threads(workers) if (workers > 1)
   {
     const int rank = omp_get_thread_num(), team = omp_get_num_threads();
+    pin_fn(rank);
     if (check_worker(failure)) {
       worker<FP4>(packed, weights, keys, scales, pages, length, heads, lut,
                   scores, tiles * rank / team, tiles * (rank + 1) / team,
@@ -311,6 +331,15 @@ void run(const float *query, const float *weights, const Keys &keys,
   }
   if (!failure.empty())
     throw Unavailable(failure);
+}
+
+template <bool FP4, class Keys, class Scales, class Pages>
+void run(const float *query, const float *weights, const Keys &keys,
+         const Scales &scales, const Pages &pages, int64_t length, int heads,
+         const float *lut, int workers, float *scores,
+         const int32_t *dirty_pairs = nullptr, int32_t dirty_count = 0) {
+  run_with_pin<FP4>(query, weights, keys, scales, pages, length, heads, lut,
+                    workers, scores, dirty_pairs, dirty_count, [](int) {});
 }
 
 #undef C4_PACK

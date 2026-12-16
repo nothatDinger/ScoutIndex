@@ -1839,10 +1839,116 @@ class MQALayer(MqaAttentionBase):
             q, _ = self.wq_a(x)
         return self._normalize_q_lora(q)
 
+    def _build_narrow_wqkv_q_view(self):
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+        from sglang.srt.utils import use_intel_amx_backend
+
+        wqkv_a = getattr(self, "wqkv_a", None)
+        method = getattr(wqkv_a, "quant_method", None)
+        r = self.q_lora_rank
+        if (
+            wqkv_a is None
+            or method is None
+            or getattr(wqkv_a, "bias", None) is not None
+            or _is_hip
+            or _is_npu
+            or _is_xpu
+            or use_intel_amx_backend(wqkv_a)
+        ):
+            return None
+        weight = getattr(wqkv_a, "weight", None)
+        if (
+            weight is None
+            or type(weight.data) is not torch.Tensor
+            or weight.ndim != 2
+            or not weight.is_contiguous()
+            or weight.shape[0] < r
+        ):
+            return None
+
+        if isinstance(method, UnquantizedLinearMethod):
+            if getattr(wqkv_a, "small_m_tiled_weight", None) is not None or getattr(
+                wqkv_a, "small_m_rowmajor", False
+            ):
+                return None
+            return SimpleNamespace(
+                weight=weight.data[:r],
+                small_m_rowmajor=False,
+                small_m_tiled_weight=None,
+                quant_method=method,
+                orig_dtype=getattr(wqkv_a, "orig_dtype", wqkv_a.params_dtype),
+                output_size_per_partition=r,
+                input_size_per_partition=wqkv_a.input_size_per_partition,
+            )
+
+        if isinstance(method, Fp8LinearMethod) and method.block_quant:
+            block_size = getattr(method, "weight_block_size", None)
+            scale = getattr(wqkv_a, "weight_scale_inv", None)
+            if (
+                method.use_marlin
+                or method.use_mxfp8
+                or getattr(method, "use_npu_block_fp8", False)
+                or (
+                    getattr(method, "block_fp8_as_mxfp8", False)
+                    and getattr(wqkv_a, "block_fp8_mxfp8_ready", False)
+                )
+                or getattr(wqkv_a, "aiter_bpreshuffled", False)
+                or getattr(weight, "is_shuffled", False)
+                or not block_size
+                or len(block_size) != 2
+                or r % block_size[0] != 0
+                or scale is None
+                or scale.ndim != 2
+                or not scale.is_contiguous()
+                or scale.shape[0] < r // block_size[0]
+            ):
+                return None
+            scale_view = scale.data[: r // block_size[0]]
+            if hasattr(scale, "power_of_two"):
+                scale_view.power_of_two = scale.power_of_two
+            if hasattr(scale, "format_ue8m0"):
+                scale_view.format_ue8m0 = scale.format_ue8m0
+            cached_bf16 = getattr(wqkv_a, "_block_fp8_bf16_weight", None)
+            return SimpleNamespace(
+                weight=weight.data[:r],
+                weight_scale_inv=scale_view,
+                _block_fp8_bf16_weight=(
+                    cached_bf16[:r] if cached_bf16 is not None else None
+                ),
+                block_fp8_mxfp8_ready=False,
+                quant_method=method,
+                orig_dtype=getattr(wqkv_a, "orig_dtype", wqkv_a.params_dtype),
+                output_size_per_partition=r,
+                input_size_per_partition=wqkv_a.input_size_per_partition,
+            )
+        return None
+
+    def _predict_q_a_fused(self, x: torch.Tensor) -> torch.Tensor:
+        if isinstance(x, torch.Tensor):
+            wqkv_a = self.wqkv_a
+            weight = getattr(wqkv_a, "weight", None)
+            scale = getattr(wqkv_a, "weight_scale_inv", None)
+            sig = (
+                weight.data_ptr() if weight is not None else 0,
+                scale.data_ptr() if scale is not None else 0,
+                getattr(wqkv_a, "block_fp8_mxfp8_ready", False),
+                getattr(wqkv_a, "aiter_bpreshuffled", False),
+            )
+            cached = getattr(self, "_narrow_wqkv_q_cache", None)
+            if cached is None or cached[0] != sig:
+                cached = (sig, MQALayer._build_narrow_wqkv_q_view(self))
+                self._narrow_wqkv_q_cache = cached
+            view = cached[1]
+            if view is not None:
+                return wqkv_a.quant_method.apply(view, x, None)
+        return self.wqkv_a(x)[0][..., : self.q_lora_rank]
+
     def predict_index_query(self, x, positions):
         """Project the previous CSA's attention input with this CSA's weights."""
-        qkv_a = self.wqkv_a(x)[0] if self.fuse_wqa_wkv else None
-        q_lora, _ = self._compute_q_a(x, qkv_a)
+        if self.fuse_wqa_wkv:
+            q_lora, _ = self._normalize_q_lora(MQALayer._predict_q_a_fused(self, x))
+        else:
+            q_lora, _ = self._compute_q_a(x, None)
         weights = self.indexer.compute_weights(x, skip_scale=True)
         return self.indexer.compute_q(q_lora, positions, weights)
 
