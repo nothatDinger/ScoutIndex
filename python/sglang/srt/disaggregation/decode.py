@@ -890,16 +890,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             kv_data_ptrs += pool_ptrs[c4_layer_num:]
             kv_data_lens += pool_lens[c4_layer_num:]
             kv_item_lens += pool_item_lens[c4_layer_num:]
-            host_entries = (
-                len(self.token_to_kv_pool.c4_indexer_kv_pool.host_buffers)
-                if self.token_to_kv_pool.offload_c4_indexer
-                and self.token_to_kv_pool.c4_indexer_kv_pool is not None
-                else 0
-            )
-            kv_data_mem_kinds += ["DRAM"] * host_entries
-            kv_data_mem_kinds += ["VRAM"] * (
-                len(pool_ptrs) - c4_layer_num - host_entries
-            )
+            index = self.token_to_kv_pool.c4_indexer_kv_pool
+            if self.token_to_kv_pool.offload_c4_indexer and index is not None:
+                kv_data_mem_kinds += ["VRAM"] * index.gpu_prefix
+                kv_data_mem_kinds += ["DRAM"] * len(index.host_buffers)
+            kv_data_mem_kinds += ["VRAM"] * (len(kv_data_ptrs) - len(kv_data_mem_kinds))
         num_draft_entries = 0
         if self.draft_token_to_kv_pool is not None:
             # Draft KV shares target virtual ids. Unified target KV is transferred

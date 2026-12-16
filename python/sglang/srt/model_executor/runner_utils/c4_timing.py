@@ -132,7 +132,7 @@ class C4Timing:
             graph_ms=self.start.elapsed_time(self.end),
             probe_ms=self.probe_start.elapsed_time(self.probe_end),
         )
-        if self.used:
+        if self.used or self.in_graph_reader is not None:
             previous = self.ready
             layers = []
             for layer in self.used:

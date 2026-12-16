@@ -2225,6 +2225,7 @@ class Envs:
     SGLANG_DSV4_C4_INDEX_GRAPH_MODE = EnvStr("in_graph")
     # Independent experiments for HiSparse C4 lookahead decode.
     SGLANG_DSV4_C4_COMPACT_TAIL = EnvBool(False)
+    SGLANG_DSV4_C4_FIRST_CSA_GPU = EnvBool(False)
     # Opt-in decode graph and C4 handoff measurements. Vary the sampling
     # phase relative to four-token writes and page boundaries.
     SGLANG_DSV4_C4_TIMING_DIR = EnvStr(None)

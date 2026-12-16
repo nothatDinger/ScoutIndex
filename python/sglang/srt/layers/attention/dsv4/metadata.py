@@ -229,6 +229,7 @@ class PagedIndexerMetadata:
     deep_gemm_varlen: bool = False
     cpu_decode: bool = False
     cpu_write_locs: InitVar[Optional[torch.Tensor]] = None
+    gpu_first_csa: InitVar[bool] = False
     cpu_indexer: Optional[CPUDecodeIndexer] = field(
         init=False, repr=False, default=None
     )
@@ -256,7 +257,7 @@ class PagedIndexerMetadata:
         init=False, repr=False, default=None
     )
 
-    def __post_init__(self, cpu_write_locs):
+    def __post_init__(self, cpu_write_locs, gpu_first_csa):
         if self.cpu_decode:
             self.cpu_indexer = CPUDecodeIndexer(
                 self.compressed_page_size,
@@ -267,9 +268,10 @@ class PagedIndexerMetadata:
             self.cpu_indexer.prepare(
                 self.page_table, self.compressed_seq_lens, cpu_write_locs
             )
-            self.deep_gemm_metadata = None
-            self.topk_metadata = torch.empty(0, device="cpu")
-            return
+            if not gpu_first_csa:
+                self.deep_gemm_metadata = None
+                self.topk_metadata = torch.empty(0, device="cpu")
+                return
         if (
             is_hip() or is_xpu() or envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get()
         ) and not self.force_deep_gemm_metadata:

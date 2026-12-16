@@ -108,6 +108,12 @@ class IndexPrediction:
         return None
 
 
+class _MailboxStep(NamedTuple):
+    seq: int
+    has_scored: bool
+    page_table: torch.Tensor
+
+
 class _QueryStage(NamedTuple):
     """Arguments retained by a TopK break for the next CSA's query copy."""
 
@@ -254,7 +260,9 @@ class CPUDecodeIndexer:
         return self.row_shard if rows > 1 else None
 
     @staticmethod
-    def can_use_in_graph(pool: Any, layer_id: int) -> bool:
+    def can_use_in_graph(pool: Any, layer_id: int, device: torch.device) -> bool:
+        if device.type != "cuda":
+            return False
         if hasattr(pool, "get_index_k_with_scale_buffer"):
             return pool.get_index_k_with_scale_buffer(layer_id) is not None
         if hasattr(pool, "get_local_buffer"):
@@ -443,6 +451,21 @@ class CPUDecodeIndexer:
                 fp8_dtype,
                 preshuffle,
             )
+        if in_graph_chain and getattr(pool, "gpu_csa_layer_id", None) == layer_id:
+            # Start the worker before the GPU-only segment. Slot 0 publishes
+            # Q on the same captured D2H stream as all later predictions.
+            gpu_first = None
+            if self._sample is not None:
+                rows = [
+                    (i, n)
+                    for i, n in enumerate(self.lengths[:num_reqs])
+                    if n > out_shape[1]
+                ]
+                gpu_first = self._sample.stage(layer_id, rows)
+            self._kick_mailbox(
+                self._prepare_mailbox_step(num_reqs), gpu_first=gpu_first
+            )
+            return
         # The layer-load wait from the pool must precede the query-ready event
         # so the CPU can safely read historical pages as soon as Q arrives.
         rows = slice(0, out_shape[0])
@@ -702,21 +725,13 @@ class CPUDecodeIndexer:
         # Publish this replay's writer before joining the scoring worker. It
         # can now score a full row as soon as the actual key writes are visible.
         pending.publish_writes(writes_done)
-        ws_step: tuple[_C4MailboxWorkspace, int, torch.Tensor] | None = None
+        ws_step = None
         if in_graph_stage0 is not None:
             s0_q, s0_w, s0_num_reqs = in_graph_stage0
+            ws_step = self._prepare_mailbox_step(s0_num_reqs)
             ws = self._in_graph_ws
-            assert ws is not None and self._lengths_cpu is not None
-            step_seq, has_scored, pt_local = ws.prepare_step(
-                page_table_cpu=self.page_table,
-                lengths_cpu=self._lengths_cpu,
-                write_locs_cpu=self._write_locs_cpu,
-                page_size=self.page_size,
-                row_slice=self.row_slice,
-                num_reqs=s0_num_reqs,
-                sample_active=timing is not None,
-            )
-            if has_scored:
+            if ws_step.has_scored:
+                assert ws is not None
                 ws.stage_query_d2h(
                     0,
                     s0_q,
@@ -725,7 +740,6 @@ class CPUDecodeIndexer:
                     record_stream=True,
                     emit_event=False,
                 )
-            ws_step = (ws, step_seq, pt_local)
         elif next_query is not None:
             # Copy on the side stream while the host scores the current layer.
             # Publish this layer's writer before any next-layer transfer fence.
@@ -773,31 +787,60 @@ class CPUDecodeIndexer:
             if timing is not None:
                 timing.copied.record()
         if ws_step is not None:
-            ws, step_seq, pt_local = ws_step
-            if timing is not None:
-                from sglang.kernels.ops.attention.dsv4.c4_tail_merge import (
-                    c4_record_step_timer,
-                )
+            self._kick_mailbox(ws_step)
 
-                c4_record_step_timer(ws.step_ctrl_dev, 4)
-                self._sample.in_graph_reader = partial(
-                    ws.collect_timing, step_seq, self.num_threads
-                )
-            pool = self._in_graph_pool
-            if pool is not None and hasattr(pool, "wait_layer_transfer"):
-                for lid in ws.layer_ids:
-                    pool.wait_layer_transfer(lid)
-            ws.kick(
-                step_seq,
-                pt_local,
-                num_threads=self.num_threads,
-                use_amx=self.use_amx,
-                use_avx512_topk=self.use_avx512_topk,
-                use_batch=self.use_batch,
-                num_init_tokens=self.num_init_tokens,
-                num_local_tokens=self.num_local_tokens,
-                record_timing=timing is not None,
+    def _prepare_mailbox_step(self, num_reqs: int) -> _MailboxStep:
+        ws = self._in_graph_ws
+        assert ws is not None and self._lengths_cpu is not None
+        return ws.prepare_step(
+            page_table_cpu=self.page_table,
+            lengths_cpu=self._lengths_cpu,
+            write_locs_cpu=self._write_locs_cpu,
+            page_size=self.page_size,
+            row_slice=self.row_slice,
+            num_reqs=num_reqs,
+            sample_active=self._sample is not None,
+        )
+
+    def _kick_mailbox(self, step: _MailboxStep, *, gpu_first=None) -> None:
+        ws = self._in_graph_ws
+        assert ws is not None
+        if self._sample is not None:
+            from sglang.kernels.ops.attention.dsv4.c4_tail_merge import (
+                c4_record_step_timer,
             )
+
+            c4_record_step_timer(ws.step_ctrl_dev, 4)
+            if gpu_first is not None:
+                gpu_first.copied.record()
+            self._sample.in_graph_reader = partial(
+                ws.collect_timing, step.seq, self.num_threads, gpu_first=gpu_first
+            )
+        pool = self._in_graph_pool
+        if pool is not None and hasattr(pool, "wait_layer_transfer"):
+            for lid in ws.layer_ids:
+                pool.wait_layer_transfer(lid)
+        ws.kick(
+            step.seq,
+            step.page_table,
+            num_threads=self.num_threads,
+            use_amx=self.use_amx,
+            use_avx512_topk=self.use_avx512_topk,
+            use_batch=self.use_batch,
+            num_init_tokens=self.num_init_tokens,
+            num_local_tokens=self.num_local_tokens,
+            record_timing=self._sample is not None,
+        )
+
+    def mark_gpu_first_done(self) -> None:
+        # Sampling is configured before graph capture. Keep the marker
+        # out of throughput-only replays.
+        if not envs.SGLANG_DSV4_C4_TIMING_DIR.get():
+            return
+        from sglang.kernels.ops.attention.dsv4.c4_tail_merge import c4_record_step_timer
+
+        assert self._in_graph_ws is not None
+        c4_record_step_timer(self._in_graph_ws.step_ctrl_dev, 5)
 
 
 @cache
@@ -1435,7 +1478,7 @@ class _C4MailboxWorkspace:
         row_slice: slice,
         num_reqs: int,
         sample_active: bool,
-    ) -> tuple[int, bool, torch.Tensor]:
+    ) -> _MailboxStep:
         self.worker.wait_idle()
         if self.prev_step_done_event is not None:
             self.prev_step_done_event.synchronize()
@@ -1465,7 +1508,7 @@ class _C4MailboxWorkspace:
         self.step_ctrl_host[1] = 1 if sample_active else 0
         self.step_ctrl_host[2] = 1 if has_scored else 0
         self.step_ctrl_host[3] = 0
-        return step_seq, has_scored, pt_local
+        return _MailboxStep(step_seq, has_scored, pt_local)
 
     def stage_query_d2h(
         self,
@@ -1561,6 +1604,8 @@ class _C4MailboxWorkspace:
         num_threads: int,
         l0_copied_event: torch.cuda.Event,
         probe_end_event: torch.cuda.Event,
+        *,
+        gpu_first=None,
     ) -> tuple[list[dict[str, Any]], float]:
         self.worker.wait_step(step_seq)
         host_stats = self.plan.layer_stats()
@@ -1569,6 +1614,30 @@ class _C4MailboxWorkspace:
         l0_copied_ns = int(self.step_ctrl_host[4].item()) & mask64
         prev_done_ns = l0_copied_ns
         out_layers: list[dict[str, Any]] = []
+        if gpu_first is not None:
+            # The event and timer[4] mark chain launch. Timer[5] follows the
+            # first GPU Top-K. Include the lead-in once in preceding_ms.
+            lead_ms = l0_copied_event.elapsed_time(gpu_first.copied)
+            l0_copied_event = gpu_first.copied
+            prev_done_ns = int(self.step_ctrl_host[5].item()) & mask64
+            gpu_ms = max(0, prev_done_ns - l0_copied_ns) * 1e-6
+            out_layers.append(
+                dict(
+                    gpu_first.data,
+                    predicted=False,
+                    staged_next=True,
+                    threads=num_threads,
+                    gpu_resident=True,
+                    preceding_ms=lead_ms + gpu_ms,
+                    gpu_segment_ms=gpu_ms,
+                    d2h_ms=0.0,
+                    h2d_ms=0.0,
+                    cpu_ms=0.0,
+                    gap_ms=0.0,
+                    next_stage_ms=0.0,
+                    submit_ns=None,
+                )
+            )
         for p in range(self.num_layers):
             sync_row = self.mailbox_sync_host[p]
             q_begin_ns = int(sync_row[1].item()) & mask64

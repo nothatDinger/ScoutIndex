@@ -841,6 +841,9 @@ class C4IndexerBackendMixin:
 
         assert isinstance(indexer_metadata, PagedIndexerMetadata)
         cpu_indexer = indexer_metadata.cpu_indexer
+        gpu_first = (
+            getattr(token_to_kv_pool, "gpu_csa_layer_id", None) == c4_indexer.layer_id
+        )
         # The offloaded writer belongs in the segment after the query handoff.
         skip_prepare_compressor = skip_compressor or cpu_indexer is not None
         use_aiter_fp4 = c4_indexer.use_fp4_indexer and is_hip()
@@ -935,12 +938,8 @@ class C4IndexerBackendMixin:
                     graph_mode = "in_graph"
                 elif configured_mode == "in_graph" and target_ref is not None:
                     in_graph_chain = _collect_predicted_csa_chain(c4_indexer)
-                    if (
-                        in_graph_chain
-                        and raw_indices.device.type == "cuda"
-                        and cpu_indexer.can_use_in_graph(
-                            token_to_kv_pool, c4_indexer.layer_id
-                        )
+                    if in_graph_chain and cpu_indexer.can_use_in_graph(
+                        token_to_kv_pool, c4_indexer.layer_id, raw_indices.device
                     ):
                         graph_mode = "in_graph"
                     elif get_breakable_capture_recorder() is not None:
@@ -951,9 +950,10 @@ class C4IndexerBackendMixin:
                 ):
                     graph_mode = configured_mode
 
-            if graph_mode == "in_graph":
+            if graph_mode == "in_graph" or gpu_first:
                 num_reqs = forward_batch.req_pool_indices.numel()
-                if prediction is None:
+                target = target_ref() if target_ref is not None else None
+                if prediction is None and graph_mode == "in_graph":
                     cpu_indexer.stage_query(
                         q_indexer,
                         weights,
@@ -965,7 +965,8 @@ class C4IndexerBackendMixin:
                         fp8_dtype=FP8_DTYPE,
                         preshuffle=preshuffle,
                     )
-                    target = target_ref()
+                in_graph_stage0 = None
+                if target is not None and graph_mode == "in_graph":
                     pred_q, pred_weights = target.predict_index_query(x, positions)
                     in_graph_stage0 = cpu_indexer.predict_in_graph(
                         forward_batch,
@@ -977,16 +978,30 @@ class C4IndexerBackendMixin:
                         fp8_dtype=FP8_DTYPE,
                         preshuffle=preshuffle,
                         weight_scale=target.indexer.weight_scale,
-                        slot_idx=0,
-                        stage_in_graph=False,
+                        slot_idx=0
+                        if prediction is None
+                        else prediction.mailbox_slot + 1,
+                        stage_in_graph=gpu_first or prediction is not None,
                     )
-                    if not skip_compressor:
-                        self.forward_indexer_compressor(
-                            x=x,
-                            forward_batch=forward_batch,
-                            layer_id=c4_indexer.layer_id,
-                            compressor=c4_indexer.compressor,
-                        )
+                if not skip_compressor:
+                    self.forward_indexer_compressor(
+                        x=x,
+                        forward_batch=forward_batch,
+                        layer_id=c4_indexer.layer_id,
+                        compressor=c4_indexer.compressor,
+                    )
+                if gpu_first:
+                    self._score_c4_indexer_on_device(
+                        c4_indexer,
+                        forward_batch,
+                        q_indexer,
+                        weights,
+                        c4_sparse_page_indices,
+                        raw_indices,
+                    )
+                    if graph_mode == "in_graph":
+                        cpu_indexer.mark_gpu_first_done()
+                elif prediction is None:
                     cpu_indexer.write_topk(
                         raw_indices,
                         fp8_dtype=FP8_DTYPE,
@@ -996,37 +1011,10 @@ class C4IndexerBackendMixin:
                         in_graph_stage0=in_graph_stage0,
                     )
                 else:
-                    assert prediction.mailbox_slot is not None
-                    if target_ref is not None:
-                        target = target_ref()
-                        if target is not None:
-                            pred_q, pred_weights = target.predict_index_query(
-                                x, positions
-                            )
-                            cpu_indexer.predict_in_graph(
-                                forward_batch,
-                                target.layer_id,
-                                pred_q,
-                                pred_weights,
-                                raw_indices.shape,
-                                num_reqs=num_reqs,
-                                fp8_dtype=FP8_DTYPE,
-                                preshuffle=preshuffle,
-                                weight_scale=target.indexer.weight_scale,
-                                slot_idx=prediction.mailbox_slot + 1,
-                                stage_in_graph=True,
-                            )
-                    if not skip_compressor:
-                        self.forward_indexer_compressor(
-                            x=x,
-                            forward_batch=forward_batch,
-                            layer_id=c4_indexer.layer_id,
-                            compressor=c4_indexer.compressor,
-                        )
                     cpu_indexer.write_topk_in_graph(
                         raw_indices,
                         prediction=prediction,
-                        is_last_csa=(target_ref is None or target_ref() is None),
+                        is_last_csa=target is None,
                     )
             else:
                 if prediction is None:
@@ -1226,6 +1214,11 @@ class C4IndexerBackendMixin:
     ) -> None:
         indexer_metadata = self.forward_metadata.indexer_metadata
         mirror = indexer_metadata.prefill_index
+        if (
+            getattr(self.token_to_kv_pool, "gpu_csa_layer_id", None)
+            == c4_indexer.layer_id
+        ):
+            mirror = None
         buffers = (
             mirror.take_for_scoring((id(self.token_to_kv_pool), c4_indexer.layer_id))
             if mirror is not None

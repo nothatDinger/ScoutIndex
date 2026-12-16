@@ -553,7 +553,21 @@ def dsv41_index_page_size() -> int:
 DSV41_INDEX_PAGE_SIZE = dsv41_index_page_size()
 
 
+def use_first_csa_gpu(device) -> bool:
+    """Only C4 offload on CUDA supports a mixed GPU/host index pool."""
+    return (
+        envs.SGLANG_DSV4_C4_FIRST_CSA_GPU.get()
+        and envs.SGLANG_INDEX_LAYER_AHEAD.get()
+        and envs.SGLANG_DSV4_C4_INDEX_GRAPH_MODE.get() == "in_graph"
+        and envs.SGLANG_DEBUG_INDEX_AHEAD_SCORING.get() in ("auto", "target_main")
+        and not _is_hip
+        and torch.device(device).type == "cuda"
+    )
+
+
 class DeepSeekV4IndexerPool(KVCache):
+    gpu_prefix = 0
+
     quant_block_size = 128
     index_k_with_scale_buffer_dtype = torch.uint8
 
@@ -595,6 +609,9 @@ class DeepSeekV4IndexerPool(KVCache):
         self.use_fp4_indexer = use_fp4_indexer
         self.uses_aiter_fp4_layout = _is_hip and self.use_fp4_indexer
         self.offload_to_cpu = offload_to_cpu
+        self.gpu_prefix = int(
+            offload_to_cpu and layer_num > 0 and use_first_csa_gpu(device)
+        )
         self.host_buffers: List[torch.Tensor] = []
         # Low-ratio pools round to nearest even; c4 keeps threshold rounding.
         self.index_k_rne = False
@@ -617,8 +634,8 @@ class DeepSeekV4IndexerPool(KVCache):
             self.size, self.page_size, self.global_page_size
         )
 
-        def allocate(shape):
-            if not self.offload_to_cpu:
+        def allocate(shape, *, resident=False):
+            if not self.offload_to_cpu or resident:
                 return torch.zeros(shape, dtype=torch.uint8, device=self.device)
             from sglang.srt.mem_cache.pool_host.common import alloc_mapped_host_buffer
 
@@ -650,7 +667,8 @@ class DeepSeekV4IndexerPool(KVCache):
                     return
 
                 self.index_k_with_scale_buffer = [
-                    allocate((num_pages, page_bytes)) for _ in range(self.layer_num)
+                    allocate((num_pages, page_bytes), resident=i < self.gpu_prefix)
+                    for i in range(self.layer_num)
                 ]
 
     def get_kv_buffer(self, layer_id: int) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -671,7 +689,9 @@ class DeepSeekV4IndexerPool(KVCache):
     def get_host_buffers(
         self, layer_id: int
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-        payload = self.host_buffers[layer_id]
+        if layer_id < self.gpu_prefix:
+            raise ValueError("GPU-resident C4 index has no host buffer")
+        payload = self.host_buffers[layer_id - self.gpu_prefix]
         scales = (
             self.host_buffers[self.layer_num + layer_id]
             if self.uses_aiter_fp4_layout
@@ -1040,6 +1060,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
     # default, so the fp8 PD/HiCache refuses don't AttributeError on them.
     _unified_kv_fp8 = False
     offload_c4_indexer = False
+    gpu_csa_layer_id: int | None = None
 
     def __init__(
         self,
@@ -1487,7 +1508,11 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                     slots_per_full_page // indexer_pool.page_size
                 )
             if ratio == 4 and self.offload_c4_indexer:
-                buffers = [buf.flatten(1) for buf in indexer_pool.host_buffers]
+                # Preserve the wire order, including a GPU-resident first CSA.
+                buffers = indexer_pool.contiguous_page_row_buffers()[
+                    : indexer_pool.gpu_prefix
+                ]
+                buffers.extend(buf.flatten(1) for buf in indexer_pool.host_buffers)
             else:
                 buffers = indexer_pool.contiguous_page_row_buffers()
             for buf in buffers:
@@ -1864,6 +1889,8 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         self.c4_kv_pool = self.kv_pools.get(4)
         self.c128_kv_pool = self.kv_pools.get(128)
         self.c4_indexer_kv_pool = self.index_pools.get(4)
+        if self.c4_indexer_kv_pool and self.c4_indexer_kv_pool.gpu_prefix:
+            self.gpu_csa_layer_id = self.sources_by_ratio[4][0]
 
     def _make_kv_pool(
         self,

@@ -1671,6 +1671,8 @@ class DeepseekV4AttnBackend(
             page_size=self.page_size,
             cpu_decode=cpu_decode,
             cpu_write_locs=core_attn_metadata.c4_out_loc if cpu_decode else None,
+            gpu_first_csa=cpu_decode
+            and getattr(self.token_to_kv_pool, "gpu_csa_layer_id", None) is not None,
             compressed_page_size=index_page_size or self.page_size // compress_ratio,
             page_table=page_table,
             compressed_seq_lens=c_seq_lens,

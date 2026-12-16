@@ -87,7 +87,12 @@ def step_metrics(rows):
         values[metric] = median(totals)
         if metric in ("cpu_ms", "gap_ms"):
             values["max_rank_" + metric] = max(totals)
-    values["first_gap_ms"] = median(r["layers"][0]["gap_ms"] for r in rows)
+    if rows[0]["layers"][0].get("gpu_resident"):
+        values["first_gpu_segment_ms"] = median(
+            r["layers"][0]["gpu_segment_ms"] for r in rows
+        )
+    else:
+        values["first_gap_ms"] = median(r["layers"][0]["gap_ms"] for r in rows)
     return values
 
 
@@ -122,9 +127,14 @@ def summarize(directory, bs, tp, skip):
             for group in groups
             for row in group
             for lay in row["layers"]
-            if lay["rows"]
+            if lay["rows"] and not lay.get("gpu_resident")
         ]
         if scored:
+            if any("compact_rows" in s for s in scored):
+                compact = sum(s.get("compact_rows", 0) for s in scored)
+                print(
+                    f"Compact tail merge on {compact}/{sum(s['rows'] for s in scored)} CPU-scored rows"
+                )
             if all("batch_rows" in s for s in scored):
                 rows = sum(s["rows"] for s in scored)
                 print(
@@ -165,12 +175,14 @@ def summarize(directory, bs, tp, skip):
         for group in groups:
             for layers in zip(*(r["layers"] for r in group), strict=True):
                 stamps = [item["submit_ns"] for item in layers]
-                skew.append((max(stamps) - min(stamps)) * 1e-6)
+                if None not in stamps:
+                    skew.append((max(stamps) - min(stamps)) * 1e-6)
                 gaps[layers[0]["layer"]].append(
                     median(item["gap_ms"] for item in layers)
                 )
         print(f"\n{len(gaps)} CSA layers, per-layer milliseconds")
-        print_stats("host_submit_skew_ms", skew)
+        if skew:
+            print_stats("host_submit_skew_ms", skew)
         for layer in sorted(gaps, key=lambda i: median(gaps[i]), reverse=True)[:5]:
             print_stats(f"layer {layer} gap_ms", gaps[layer])
     return mean(s["period_ms"] for s in steps)

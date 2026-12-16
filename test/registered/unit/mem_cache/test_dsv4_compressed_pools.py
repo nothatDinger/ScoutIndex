@@ -233,7 +233,7 @@ class TestDSV4CompressedPools(CustomTestCase):
                     for width in (32, 2)
                 ]
                 indexer = SimpleNamespace(
-                    contiguous_page_row_buffers=lambda: indexer_buffers
+                    contiguous_page_row_buffers=lambda: indexer_buffers, gpu_prefix=0
                 )
                 with (
                     patch.object(pool, "_make_kv_pool", side_effect=kv_factory),
@@ -794,6 +794,47 @@ class TestV41KVPoolLayouts(CustomTestCase):
         c4_kv_rows = _num_dsv4_physical_kv_pages(PAGE_SIZE, PAGE_SIZE // 4, PAGE_SIZE)
         self.assertEqual(rows[:2], [c4_kv_rows] * 2)  # c4 KV, then its indexer
         self.assertEqual(min(rows), c4_kv_rows)
+
+    def test_hybrid_c4_pd_keeps_layer_order_across_memory_types(self):
+        # Distinct pointers stand in for host and device aliases of the
+        # mapped allocation. PD must register the host pointer for CSA 2.
+        def mapped(shape, dtype, device):
+            return torch.zeros(shape, dtype=dtype), torch.empty(shape, dtype=dtype)
+
+        with (
+            patch(
+                "sglang.srt.mem_cache.deepseek_v4_memory_pool.use_first_csa_gpu",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.mem_cache.pool_host.common.alloc_mapped_host_buffer", mapped
+            ),
+        ):
+            pool = self.make_pool(
+                [0, 4, 128, 4],
+                [],
+                KVLayout.V4,
+                full_size=4096,
+                c4_size=512,
+                c128_size=32,
+                c4_state_pool_size=16,
+                c128_state_pool_size=16,
+                enable_hisparse=True,
+                offload_c4_indexer=True,
+            )
+        index = pool.c4_indexer_kv_pool
+        self.assertEqual(pool.gpu_csa_layer_id, 1)
+        self.assertEqual(len(index.host_buffers), 1)
+        ptrs, sizes, strides = pool.get_contiguous_buf_infos()
+        self.assertEqual(
+            ptrs[2:4],
+            [
+                index.get_index_k_with_scale_buffer(0).data_ptr(),
+                index.host_buffers[0].data_ptr(),
+            ],
+        )
+        self.assertEqual(sizes[2], sizes[3])
+        self.assertEqual(strides[2], strides[3])
 
     def test_hisparse_index_covers_full_logical_slots_on_host_or_device(self):
         def allocate_mapped(shape, dtype, device):

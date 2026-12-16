@@ -1993,6 +1993,16 @@ class TestSWAPoolFloor(CustomTestCase):
                     offload = DSV4PoolConfigurator(runner)
                 with envs.SGLANG_DISABLE_DSV4_C4_INDEX_OFFLOAD.override(True):
                     resident = DSV4PoolConfigurator(runner)
+                with (
+                    envs.SGLANG_DISABLE_DSV4_C4_INDEX_OFFLOAD.override(False),
+                    envs.SGLANG_DSV4_C4_FIRST_CSA_GPU.override(True),
+                    envs.SGLANG_INDEX_LAYER_AHEAD.override(True),
+                ):
+                    hybrid = DSV4PoolConfigurator(runner)
+                    self.assertEqual(
+                        hybrid.bytes_per_full_token - offload.bytes_per_full_token,
+                        132 / 4,
+                    )
                 self.assertEqual(offload.indexer_bytes_per_token, 0)
                 self.assertEqual(resident.indexer_bytes_per_token, 132)
                 self.assertEqual(

@@ -232,6 +232,7 @@ class CompressorBackendMixin:
             if compressor.is_in_indexer
             and compressor.ratio == 4
             and getattr(token_to_kv_pool, "offload_c4_indexer", False)
+            and getattr(token_to_kv_pool, "gpu_csa_layer_id", None) != layer_id
             else None
         )
         if mirror is not None:

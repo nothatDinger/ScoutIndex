@@ -2196,7 +2196,74 @@ class TestC4CPUIndexer(unittest.TestCase):
         finally:
             worker.close()
 
+    def test_hybrid_decode_builds_device_plan_and_cpu_metadata(self):
+        pages = torch.tensor([[0, 1]], dtype=torch.int32)
+        lengths = torch.tensor([79], dtype=torch.int32)
+        plan = torch.tensor([123], dtype=torch.int32)
+        with (
+            envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.override(True),
+            patch(
+                "sglang.kernels.ops.attention.dsv4.plan_topk_v2", return_value=plan
+            ) as make_plan,
+        ):
+            metadata = PagedIndexerMetadata(
+                256,
+                64,
+                pages,
+                lengths,
+                True,
+                cpu_decode=True,
+                gpu_first_csa=True,
+            )
+        make_plan.assert_called_once_with(lengths)
+        self.assertIs(metadata.topk_metadata, plan)
+        self.assertEqual(metadata.cpu_indexer.lengths, [79])
+
+    def test_first_csa_gpu_keeps_host_indices_for_remaining_layers(self):
+        def allocate(shape, dtype, device):
+            host = torch.empty(shape, dtype=dtype)
+            return host, host.view_as(host)
+
+        with (
+            patch(
+                "sglang.srt.mem_cache.pool_host.common.alloc_mapped_host_buffer",
+                allocate,
+            ),
+            patch(
+                "torch.zeros",
+                side_effect=lambda shape, **kw: torch.empty(shape, dtype=kw["dtype"]),
+            ),
+            envs.SGLANG_DSV4_C4_FIRST_CSA_GPU.override(True),
+            envs.SGLANG_INDEX_LAYER_AHEAD.override(True),
+        ):
+            pool = DeepSeekV4IndexerPool(
+                256,
+                64,
+                torch.uint8,
+                128,
+                3,
+                "cuda",
+                False,
+                use_fp4_indexer=False,
+                offload_to_cpu=True,
+            )
+        self.assertEqual(pool.gpu_prefix, 1)
+        self.assertEqual(len(pool.host_buffers), 2)
+        with self.assertRaisesRegex(ValueError, "no host"):
+            pool.get_host_buffers(0)
+        for i in (1, 2):
+            self.assertEqual(
+                pool.get_host_buffers(i)[0].data_ptr(),
+                pool.get_index_k_with_scale_buffer(i).data_ptr(),
+            )
+
     def test_in_graph_21_csa_uses_three_breaks_and_reports_timing(self):
+        self._check_in_graph_21_csa(gpu_first=False)
+
+    def test_in_graph_gpu_first_uses_two_breaks_and_reports_timing(self):
+        self._check_in_graph_21_csa(gpu_first=True)
+
+    def _check_in_graph_21_csa(self, *, gpu_first):
         import sglang.srt.layers.attention.dsv4.cpu_indexer as cpu_idx_mod
         from sglang.kernels.ops.kvcache.dsv4_index_k_cache import index_key_views
         from sglang.srt.layers.attention.dsv4.cpu_indexer import (
@@ -2235,9 +2302,20 @@ class TestC4CPUIndexer(unittest.TestCase):
                 layers[i - 1].next_index_attention = lambda target=target: target
 
         backend = C4IndexerBackendMixin()
-        backend._forward_prepare_normal = Mock(return_value=(inputs[0], weights))
+
+        def first_gpu_score(indexer, fb, q, w, pages, raw):
+            self.assertEqual(indexer.layer_id, 0)
+            self.assertIs(q, inputs0)
+            enqueue_or_run(
+                lambda: raw.fill_(int(q[0, 0, 1].float()) if lengths[0] else -1)
+            )
+
+        inputs0 = inputs[0]
+        backend._forward_prepare_normal = Mock(return_value=(inputs0, weights))
+        backend._score_c4_indexer_on_device = Mock(side_effect=first_gpu_score)
         backend.forward_indexer_compressor = Mock()
         backend.token_to_kv_pool = SimpleNamespace(
+            gpu_csa_layer_id=0 if gpu_first else None,
             layer_mapping={2 * i: DeepSeekV4LayerItem(4, i) for i in range(count)},
             get_host_index_k_buffers=lambda layer: (buffers[layer // 2], None),
             get_index_k_with_scale_buffer=lambda layer: buffers[layer // 2],
@@ -2431,6 +2509,7 @@ class TestC4CPUIndexer(unittest.TestCase):
 
         with (
             envs.SGLANG_DSV4_C4_INDEX_GRAPH_MODE.override("in_graph"),
+            envs.SGLANG_DSV4_C4_TIMING_DIR.override("test"),
             envs.SGLANG_DEBUG_INDEX_AHEAD_SCORING.override("target_main"),
             patch(
                 "sglang.srt.mem_cache.pool_host.common.alloc_mapped_host_buffer",
@@ -2462,33 +2541,20 @@ class TestC4CPUIndexer(unittest.TestCase):
             patch.object(torch.cuda, "Event", _FakeEvent),
             patch.object(bcg, "get_device_module", return_value=torch.cpu),
         ):
-            # Force in_graph activation even though test tensors live on CPU.
-            orig_collect = __import__(
-                "sglang.srt.layers.attention.dsv4.indexer",
-                fromlist=["_collect_predicted_csa_chain"],
-            )._collect_predicted_csa_chain
-            lengths.zero_()
             begin_seg()
             with (
                 bcg.use_breakable_capture_recorder(recorder),
                 patch.object(
-                    torch.Tensor,
-                    "device",
-                    property(lambda t: SimpleNamespace(type="cuda", index=0)),
+                    cpu_idx_mod.CPUDecodeIndexer, "can_use_in_graph", return_value=True
                 ),
-            ):
-                pass
-            # Instead of patching Tensor.device globally, patch raw_indicescheck via helper:
-            active_seg_ops.clear()
-            graph._segments.clear()
-            graph._break_fns.clear()
-            begin_seg()
-            with (
-                bcg.use_breakable_capture_recorder(recorder),
                 patch.object(
-                    cpu_idx_mod.CPUDecodeIndexer,
-                    "can_use_in_graph",
-                    staticmethod(lambda pool, lid: True),
+                    cpu_idx_mod,
+                    "_get_mailbox_workspace",
+                    side_effect=lambda **kw: cpu_idx_mod._C4MailboxWorkspace(
+                        **{k: v for k, v in kw.items() if k != "use_amx"},
+                        kernel_mod=kernel,
+                        worker=cpu_idx_mod._shared_mailbox_worker(0, kernel),
+                    ),
                 ),
             ):
                 backend.forward_metadata = SimpleNamespace(
@@ -2503,78 +2569,17 @@ class TestC4CPUIndexer(unittest.TestCase):
                         cpu_write_locs=torch.tensor([128]),
                     ),
                 )
-                # Run L0..L20 forcing graph_mode="in_graph" via cuda check patch in indexer.
                 for i, indexer in enumerate(layers):
-                    out_view = Mock(wraps=outputs[i])
                     core.c4_sparse_raw_indices = outputs[i]
-                    if i == 0:
-                        with patch.object(
-                            cpu_idx_mod,
-                            "_get_mailbox_workspace",
-                            wraps=lambda **kw: cpu_idx_mod._C4MailboxWorkspace(
-                                device=torch.device("cpu"),
-                                pool=kw["pool"],
-                                page_size=kw["page_size"],
-                                global_rows=kw["global_rows"],
-                                local_rows=kw["local_rows"],
-                                topk=kw["topk"],
-                                heads=kw["heads"],
-                                fp4=kw["fp4"],
-                                w_dtype=kw["w_dtype"],
-                                chain=kw["chain"],
-                                fp8_dtype=kw["fp8_dtype"],
-                                preshuffle=kw["preshuffle"],
-                                kernel_mod=kernel,
-                                worker=cpu_idx_mod._shared_mailbox_worker(0, kernel),
-                            ),
-                        ):
-                            cpu_indexer = (
-                                backend.forward_metadata.indexer_metadata.cpu_indexer
-                            )
-                            chain = orig_collect(indexer)
-                            cpu_indexer.stage_query(
-                                inputs[0],
-                                weights,
-                                backend.token_to_kv_pool,
-                                indexer.layer_id,
-                                1,
-                                outputs[0].shape,
-                                in_graph_chain=chain,
-                                fp8_dtype=FP8_DTYPE,
-                                preshuffle=False,
-                            )
-                            t0 = indexer.next_index_attention()
-                            pq, pw = t0.predict_index_query(weights, core.positions)
-                            s0 = cpu_indexer.predict_in_graph(
-                                batch,
-                                t0.layer_id,
-                                pq,
-                                pw,
-                                outputs[0].shape,
-                                num_reqs=1,
-                                fp8_dtype=FP8_DTYPE,
-                                preshuffle=False,
-                                weight_scale=t0.indexer.weight_scale,
-                                slot_idx=0,
-                                stage_in_graph=False,
-                            )
-                            cpu_indexer.write_topk(
-                                outputs[0],
-                                fp8_dtype=FP8_DTYPE,
-                                preshuffle=False,
-                                weight_scale=indexer.weight_scale,
-                                prediction=None,
-                                in_graph_stage0=s0,
-                            )
-                    else:
-                        backend.forward_c4_indexer(weights, weights, indexer, batch)
-                    del out_view
+                    backend.forward_c4_indexer(weights, weights, indexer, batch)
             end_seg()
 
-            # Verify 21 CSAs produce ONLY 3 breaks and 4 segments!
             self.assertIsNone(batch.index_prediction)
-            self.assertEqual(len(graph._break_fns), 3)
-            self.assertEqual(len(graph._segments), 4)
+            self.assertEqual(
+                backend._score_c4_indexer_on_device.call_count, int(gpu_first)
+            )
+            self.assertEqual(len(graph._break_fns), 3 - int(gpu_first))
+            self.assertEqual(len(graph._segments), 4 - int(gpu_first))
 
             for dim, length in ((0, 64), (1, 65), (0, 0)):
                 inputs.zero_()
@@ -2616,6 +2621,11 @@ class TestC4CPUIndexer(unittest.TestCase):
                 self.assertEqual(len(samples), 2)
                 for sample, slots in zip(samples, (64, 0), strict=True):
                     self.assertEqual(len(sample["layers"]), count)
+                    if gpu_first:
+                        first = sample["layers"][0]
+                        self.assertTrue(first["gpu_resident"])
+                        self.assertGreater(first["gpu_segment_ms"], 0)
+                        self.assertIsNone(first["submit_ns"])
                     for i, layer in enumerate(sample["layers"]):
                         self.assertEqual(layer["layer"], 2 * i)
                         self.assertEqual(layer["predicted"], i > 0)

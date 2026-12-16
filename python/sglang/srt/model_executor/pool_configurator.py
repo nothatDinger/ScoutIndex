@@ -48,6 +48,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     get_dsv4_indexer_bytes_per_token,
     get_swa_ring_size,
     resolve_compress_state_ring_size,
+    use_first_csa_gpu,
     uses_draft_swa_ring,
 )
 from sglang.srt.mem_cache.memory_pool import (
@@ -1377,6 +1378,15 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         self.stage_owner_layers = collect_sources_by_ratio(
             cfg.compress_ratios, cfg.hf_config.kv_source_layer_ids, stage
         )
+        if (
+            self.indexer_bytes_per_token == 0
+            and self.num_layers(4)
+            and use_first_csa_gpu(kvc.device)
+        ):
+            # The compressed term is multiplied by the PP-local owner count.
+            self.indexer_bytes_per_token = get_dsv4_indexer_bytes_per_token(
+                self.indexer_head_dim, get_exec().kernel.enable_deepseek_v4_fp4_indexer
+            ) / self.num_layers(4)
         self.operator_swa_ratio = _operator_swa_full_tokens_ratio()
         self.swa_ratio = (
             self.operator_swa_ratio
@@ -1407,7 +1417,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         if enable_hisparse:
             logger.info(
                 "HiSparse c4 host-to-device ratio = %s (attention KV), "
-                "c4_index_hbm_bytes_per_logical_slot=%d",
+                "c4_index_hbm_bytes_per_logical_slot_per_layer=%.3f",
                 self.c4_shrink_factor,
                 self.indexer_bytes_per_token,
             )
