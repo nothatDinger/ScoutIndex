@@ -48,12 +48,23 @@ class MooncakeTransport(Transport):
     about 5 s (ADR #44186). The protocol's worker threads supply concurrency.
     """
 
-    def __init__(self, *, engine):
+    def __init__(self, *, engine, shared_region: tuple[int, int] | None = None):
         # Shared with HiCache, the encoder and elastic EP: close() never destroys it.
         self._engine = engine
-        # (ptr, length) each key is registered with. Keys sharing a region share
-        # one engine registration: double registration fails in the engine.
+        self._shared_region = shared_region
+        # Keep the exact view bases for write_all. Overlapping views of a
+        # shared decode pool must share one engine registration.
         self._registrations: Dict[BufferKey, Tuple[int, int]] = {}
+
+    def _region(self, view: tuple[int, int]) -> tuple[int, int]:
+        if self._shared_region is not None:
+            base, size = self._shared_region
+            ptr, length = view
+            if base <= ptr < base + size:
+                if ptr + length > base + size:
+                    raise ValueError("KV view exceeds the shared registration")
+                return self._shared_region
+        return view
 
     @property
     def session_id(self) -> str:
@@ -75,18 +86,18 @@ class MooncakeTransport(Transport):
                 != (r.ptr, r.length)
             ]
         )
-        registered_regions = set(self._registrations.values())
+        registered_regions = set(map(self._region, self._registrations.values()))
         new_regions = []
         for r in registrations:
             if r.length == 0:
                 # Elided DSA index-K layers keep a 0-row buffer for alignment;
                 # the engine rejects zero-length regions and nothing writes them.
                 continue
-            region = (r.ptr, r.length)
+            region = self._region((r.ptr, r.length))
             if region not in registered_regions:
                 registered_regions.add(region)
                 new_regions.append(region)
-            self._registrations[r.key] = region
+            self._registrations[r.key] = (r.ptr, r.length)
         if new_regions:
             ptrs, lens = zip(*new_regions)
             self._engine.batch_register(list(ptrs), list(lens))
@@ -94,9 +105,13 @@ class MooncakeTransport(Transport):
     def deregister(self, keys: Sequence[BufferKey]) -> None:
         """Unregister `keys`, preserving regions still held by other keys."""
         released_regions = {
-            self._registrations.pop(key) for key in keys if key in self._registrations
+            self._region(self._registrations.pop(key))
+            for key in keys
+            if key in self._registrations
         }
-        unused_regions = released_regions - set(self._registrations.values())
+        unused_regions = released_regions - set(
+            map(self._region, self._registrations.values())
+        )
         if unused_regions:
             self._engine.batch_deregister([ptr for ptr, _ in unused_regions])
 

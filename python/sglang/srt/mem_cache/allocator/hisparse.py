@@ -355,6 +355,38 @@ class HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
 
 
 class DeepSeekV4HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
+    shared_blocks = None
+    padded_buffer_size = 0
+
+    def check_decode_capacity(
+        self, *, num_tokens, tree_cache, requests=None, spec_algorithm=None
+    ):
+        # DSV4 owns its padded C4 buffer before the first decode. alloc_decode
+        # advances only Full/SWA, even on a page boundary. Keep the C4 check
+        # for extend and new requests, which really do need physical C4 pages.
+        if self.shared_blocks is not None and not self.shared_blocks.ensure(
+            num_tokens, num_tokens, self.pending_c4()
+        ):
+            return False
+        return self.logical_attn_allocator.check_decode_capacity(
+            num_tokens=num_tokens,
+            tree_cache=tree_cache,
+            requests=requests,
+            spec_algorithm=spec_algorithm,
+        )
+
+    def alloc_decode(self, seq_lens, seq_lens_cpu, last_loc):
+        # Direct takes (including replay) must obey the same joint limit as
+        # admission before either child allocator consumes a page.
+        if self.shared_blocks is not None:
+            count = get_num_new_pages(seq_lens_cpu, self.page_size, decode=True)
+            tokens = count * self.page_size
+            if count and not self.shared_blocks.ensure(
+                tokens, tokens, self.pending_c4()
+            ):
+                return None
+        return super().alloc_decode(seq_lens, seq_lens_cpu, last_loc)
+
     @property
     def has_window_pool(self) -> bool:
         # Wraps an SWA allocator and exposes its full interface.
@@ -416,6 +448,32 @@ class DeepSeekV4HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
         self.hisparse_kvcache.register_mapping(
             weakref.proxy(self.full_to_hisparse_device_index_mapping)
         )
+        self.shared_blocks = getattr(self._kvcache, "shared_blocks", None)
+        if self.shared_blocks is not None:
+            self.shared_blocks.bind(
+                logical_attn_allocator, self.hisparse_attn_allocator
+            )
+
+    def clear(self):
+        super().clear()
+        self.prefill_claims = {}
+        if self.shared_blocks is not None:
+            self.shared_blocks.reset()
+
+    def pending_c4(self):
+        return sum(self.prefill_claims.values())
+
+    def prefill_c4(self, tokens):
+        # Compression emits one slot per complete group of four.
+        p = self.hisparse_page_size
+        return ((tokens // self.compress_ratio + p - 1) // p) * p
+
+    def record_prefill(self, row, length, prompt_length):
+        # Protect the rest of a chunked prompt and the eventual decode buffer
+        # while its already allocated pages are being copied asynchronously.
+        self.prefill_claims[row] = max(
+            self.padded_buffer_size, self.prefill_c4(prompt_length)
+        ) - self.prefill_c4(length)
 
     @property
     def size(self) -> int:
@@ -451,16 +509,22 @@ class DeepSeekV4HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
         )
 
     def create_prefill_budget(self, tree_cache, *, num_mixed_decode_tokens=0):
-        # Use this wrapper's capacity, which also includes the compressed pool.
-        from sglang.srt.mem_cache.prefill_budget import SWAPrefillBudget
-
-        return SWAPrefillBudget(
-            self, tree_cache, num_mixed_decode_tokens=num_mixed_decode_tokens
+        from sglang.srt.mem_cache.prefill_budget import (
+            DSV4HiSparsePrefillBudget,
+            SWAPrefillBudget,
         )
 
+        budget = (
+            DSV4HiSparsePrefillBudget if self.padded_buffer_size else SWAPrefillBudget
+        )
+        return budget(self, tree_cache, num_mixed_decode_tokens=num_mixed_decode_tokens)
+
     def swa_capacity_and_available(self, *, full_capacity, swa_capacity):
+        if self.shared_blocks is not None:
+            full_capacity = self.shared_blocks.capacity(0)
+            swa_capacity = self.shared_blocks.capacity(1)
         return (
-            (full_capacity, self.full_available_size()),
+            (full_capacity, self.logical_attn_allocator.full_available_size()),
             (swa_capacity, self.swa_available_size()),
         )
 
@@ -480,8 +544,36 @@ class DeepSeekV4HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
     def window_pool_names(self):
         return self.logical_attn_allocator.window_pool_names()
 
+    def prealloc_ceiling_fits(self, demand):
+        if self.shared_blocks is None:
+            return super().prealloc_ceiling_fits(demand)
+        (swa,) = demand.checked(self.window_pool_names()).window_tokens.values()
+        return self.shared_blocks.fits_empty(
+            demand.full_tokens, swa, self.padded_buffer_size
+        )
+
+    def prealloc_fits(
+        self, demand, *, evictable, full_budget_tokens, window_budget_tokens=None
+    ):
+        if self.shared_blocks is None:
+            return super().prealloc_fits(
+                demand,
+                evictable=evictable,
+                full_budget_tokens=full_budget_tokens,
+                window_budget_tokens=window_budget_tokens,
+            )
+        # Shared PD budgets start at zero and subtract existing reservations.
+        # The live pages are already absent from the arena's free lists.
+        (name,) = self.window_pool_names()
+        swa = demand.checked((name,)).window_tokens[name]
+        return self.shared_blocks.ensure(
+            full=demand.full_tokens - min(0, full_budget_tokens),
+            swa=swa - min(0, (window_budget_tokens or {}).get(name, 0)),
+            c4=self.pending_c4() + self.padded_buffer_size,
+        )
+
     def reclaim_for_prealloc(self, tree_cache, demand) -> str | None:
-        # C4 needs no reclaim here: full_available_size prices it into the budget.
+        # PD has already reserved the padded C4 buffer at admission.
         return self.logical_attn_allocator.reclaim_for_prealloc(tree_cache, demand)
 
     def free_swa(self, free_indices: torch.Tensor):
@@ -519,31 +611,32 @@ class DeepSeekV4HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
     def alloc_device_buffer(self, allocated_indices, need_size: int):
         assert need_size % self.hisparse_page_size == 0
         hisparse_indices = self.full_to_hisparse_device_index_mapping[allocated_indices]
-        self.full_to_hisparse_device_index_mapping[allocated_indices] = 0
         hisparse_indices = hisparse_indices[hisparse_indices > 0]
 
-        device_buffer_size = need_size - self.hisparse_page_size
-        P = len(hisparse_indices)
-        if P > device_buffer_size + 1:
-            newest_src = hisparse_indices[P - 1].clone()
-            old_at_dbs = hisparse_indices[device_buffer_size].clone()
-            hisparse_indices[device_buffer_size] = newest_src
-            hisparse_indices[P - 1] = old_at_dbs
+        p = self.hisparse_page_size
+        extra = max(0, need_size - (len(hisparse_indices) + p - 1) // p * p)
+        if self.shared_blocks is not None and not self.shared_blocks.ensure(
+            c4=max(extra, self.pending_c4())
+        ):
+            return None
+        if self.hisparse_attn_allocator.available_size() < extra:
+            return None
+        self.full_to_hisparse_device_index_mapping[allocated_indices] = 0
 
-        if len(hisparse_indices) >= need_size:
-            buffer_indices = hisparse_indices[:need_size]
-            surplus = hisparse_indices[need_size:]
-            if surplus.numel() > 0:
-                buffer_pages = torch.unique(buffer_indices // self.hisparse_page_size)
-                surplus_pages = torch.unique(surplus // self.hisparse_page_size)
-                pure_surplus = surplus_pages[~torch.isin(surplus_pages, buffer_pages)]
-                if pure_surplus.numel() > 0:
-                    self.hisparse_attn_allocator.free(
-                        pure_surplus * self.hisparse_page_size
-                    )
-        else:
-            buffer_indices = self._extend_device_buffer(hisparse_indices, need_size)
-        return buffer_indices
+        hot = need_size - p
+        if len(hisparse_indices) <= hot:
+            return self._extend_device_buffer(hisparse_indices, need_size)
+
+        # Keep the entire last prefill page as the reserved page. Swapping a
+        # single slot would pin two pages or duplicate slots when padding a
+        # partial tail. The first reserved slot must hold the newest token.
+        last = len(hisparse_indices) - 1
+        tail_start = last // p * p
+        if tail_start > hot:
+            self.hisparse_attn_allocator.free(hisparse_indices[hot:tail_start:p])
+        offsets = torch.arange(p, device=self.device, dtype=hisparse_indices.dtype)
+        reserved = hisparse_indices[tail_start] + (offsets + last % p) % p
+        return torch.cat((hisparse_indices[:hot], reserved))
 
     def get_last_loc_compressed(self, last_locs: torch.Tensor):
         # Last complete C4 block of a prefix of last_loc + 1 tokens; -1 stays -1.
@@ -573,6 +666,12 @@ class DeepSeekV4HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
             page_size=self.hisparse_page_size,
             prefix_lens=prefix_lens_cpu // self.compress_ratio,
         )
+        if self.shared_blocks is not None and not self.shared_blocks.ensure(
+            num_new_pages_logical * self.page_size,
+            num_new_pages_logical * self.page_size,
+            num_new_pages_hisparse * self.hisparse_page_size,
+        ):
+            return None
         if (
             num_new_pages_logical
             > self.logical_attn_allocator.available_size() // self.page_size

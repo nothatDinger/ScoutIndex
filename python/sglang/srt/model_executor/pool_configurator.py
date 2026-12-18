@@ -103,6 +103,10 @@ class MemoryPoolConfig:
     # None allows token KV to borrow unused state/window capacity.
     unified_full_cap_tokens: Optional[int] = None
 
+    # Number of physical blocks initially owned by Full, SWA and C4. In
+    # shared mode the *_max_total_num_tokens fields are address spans.
+    hisparse_blocks: tuple[int, int, int] | None = None
+
     def __post_init__(self):
         if self.max_total_num_tokens <= 0:
             msg = "Not enough memory. Please try to increase --mem-fraction-static."
@@ -1168,14 +1172,8 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         return self._solve_pool_sizes(max_total_num_tokens, page_size)
 
 
-def compute_swa_request_cap(
-    *,
-    page_size: int,
-    window: int,
-    attn_dp_size: int,
-    max_running_requests: int | None = None,
-) -> int:
-    """Worst-case SWA slots the scheduler holds live at max_running_requests."""
+def decode_swa_slots_per_request(page_size: int, window: int) -> int:
+    """Peak retained SWA tail plus the next decode allocation."""
     draft_tokens = get_spec().speculative_num_draft_tokens or 1
     eviction_interval = max(1, envs.SGLANG_SWA_EVICTION_INTERVAL.get())
 
@@ -1186,8 +1184,19 @@ def compute_swa_request_cap(
         decode_alloc = page_size
     else:
         decode_alloc = get_spec_decode_reach(page_size)
-    per_request = trailing_tokens + decode_alloc
+    return trailing_tokens + decode_alloc
 
+
+def compute_swa_request_cap(
+    *,
+    page_size: int,
+    window: int,
+    attn_dp_size: int,
+    max_running_requests: int | None = None,
+    prefill_chunk_size: int | None = None,
+) -> int:
+    """Worst-case SWA slots the scheduler holds live at max_running_requests."""
+    per_request = decode_swa_slots_per_request(page_size, window)
     if max_running_requests is None:
         max_running_requests = get_schedule().max_running_requests
     num_reqs = max(1, max_running_requests // attn_dp_size)
@@ -1198,10 +1207,10 @@ def compute_swa_request_cap(
         )
     else:
         chunks_in_flight = 1 if get_schedule().disable_overlap_schedule else 2
+        if prefill_chunk_size is None:
+            prefill_chunk_size = get_schedule().chunked_prefill_size
         return (
-            per_request * num_reqs
-            + chunks_in_flight * get_schedule().chunked_prefill_size
-            + page_size
+            per_request * num_reqs + chunks_in_flight * prefill_chunk_size + page_size
         )
 
 
@@ -1310,6 +1319,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
     # replacing the (T+D)/T inflation.
     _draft_kv_priced_exactly = False
     _npu_dspark_draft_layers = 0
+    hisparse_policy = None
 
     def __init__(self, kvc: KVCacheConfigurator):
         self.kv_cache_dtype_str = kvc.kv_cache_dtype_str
@@ -1355,7 +1365,10 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         # Static HBM per logical C4 index slot. Offload keeps its persistent
         # keys and scales in pinned memory; prefill pages live with the request.
         enable_hisparse = get_memory().enable_hisparse
-        if enable_hisparse and supports_dsv4_indexer_offload(cfg.hf_config, kvc.device):
+        self.offload_index = enable_hisparse and supports_dsv4_indexer_offload(
+            cfg.hf_config, kvc.device
+        )
+        if self.offload_index:
             self.indexer_bytes_per_token = 0
         else:
             # HIP prices FP4 directly. NVIDIA keeps the FP8 estimate.
@@ -1410,11 +1423,19 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         if enable_hisparse:
             from sglang.srt.mem_cache.sparsity import parse_hisparse_config
 
-            self.c4_shrink_factor = parse_hisparse_config().host_to_device_ratio
+            sparse = parse_hisparse_config()
+            self.c4_shrink_factor = sparse.host_to_device_ratio
+            if sparse.sparse_extra_config.get("pool_mode", "ratio") != "ratio":
+                from sglang.srt.model_executor.dsv4_hisparse_sizing import (
+                    HiSparsePolicy,
+                )
+
+                self.hisparse_policy = HiSparsePolicy.parse(self, sparse, kvc)
+                self.c4_shrink_factor = 1
         else:
             self.c4_shrink_factor = 1
         assert self.c4_shrink_factor >= 1
-        if enable_hisparse:
+        if enable_hisparse and self.hisparse_policy is None:
             logger.info(
                 "HiSparse c4 host-to-device ratio = %s (attention KV), "
                 "c4_index_hbm_bytes_per_logical_slot_per_layer=%.3f",
@@ -2003,6 +2024,9 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             "page_size must be multiple of 128 for compressed attention"
         )
 
+        if self.hisparse_policy is not None:
+            return self.hisparse_policy.solve(self, available_bytes)
+
         max_running_requests_per_worker = self._resolve_max_running_requests_per_worker(
             available_bytes
         )
@@ -2066,6 +2090,9 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
     ) -> MemoryPoolConfig:
         # Token count, not a byte budget: the fixed pools are not re-subtracted, so
         # the input must not exceed what calculate_pool_sizes derived for it.
+        if self.hisparse_policy is not None:
+            return self.hisparse_policy.constrain(self, max_total_num_tokens)
+
         assert page_size % 128 == 0, (
             "page_size must be multiple of 128 for compressed attention"
         )

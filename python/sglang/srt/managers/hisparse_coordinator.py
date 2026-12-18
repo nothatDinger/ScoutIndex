@@ -593,11 +593,13 @@ class HiSparseCoordinator:
         self.mem_pool_device = self.token_to_kv_pool_allocator.get_hisparse_kvcache()
         if self.is_dsv4_hisparse:
             page_size = self.mem_pool_device.page_size
-            num_host_pages = (
-                self.token_to_kv_pool_allocator.size_full // self.compress_ratio
-                + page_size
-                - 1
-            ) // page_size
+            blocks = self.token_to_kv_pool_allocator.shared_blocks
+            live = (
+                blocks.live_limit
+                if blocks is not None
+                else self.token_to_kv_pool_allocator.size_full
+            )
+            num_host_pages = (live // self.compress_ratio + page_size - 1) // page_size
             self.mem_pool_host = DeepSeekV4PagedHostPool(
                 pool_name="dsv4_hisparse_c4",
                 device_buffers=self.mem_pool_device.kv_buffer,
@@ -670,6 +672,8 @@ class HiSparseCoordinator:
         self.padded_buffer_size = (
             self.device_buffer_size + self.mem_pool_device.page_size
         )
+        if self.is_dsv4_hisparse:
+            self.token_to_kv_pool_allocator.padded_buffer_size = self.padded_buffer_size
 
         self.req_to_device_buffer = torch.zeros(
             (max_num_req_slots, self.padded_buffer_size),
@@ -869,6 +873,11 @@ class HiSparseCoordinator:
     def get_token_stats(self) -> HiSparseTokenStats:
         device_allocator = self.token_to_kv_pool_allocator.hisparse_attn_allocator
         device_capacity = device_allocator.size
+        if (
+            self.is_dsv4_hisparse
+            and self.token_to_kv_pool_allocator.shared_blocks is not None
+        ):
+            device_capacity = self.token_to_kv_pool_allocator.shared_blocks.capacity(2)
         device_tokens = device_capacity - device_allocator.available_size()
         host_capacity = self.mem_pool_host.size
         host_tokens = host_capacity - self.mem_pool_host.available_size()
@@ -1023,6 +1032,10 @@ class HiSparseCoordinator:
         buffer_indices = buffer_indices.to(torch.int32)
         self.req_to_device_buffer[req.kv.req_pool_idx, :alloc_size] = buffer_indices
         self.req_device_buffer_size[req.kv.req_pool_idx] = alloc_size
+        if self.is_dsv4_hisparse:
+            self.token_to_kv_pool_allocator.prefill_claims.pop(
+                req.kv.req_pool_idx, None
+            )
 
         self.req_device_buffer_tokens[
             :, req.kv.req_pool_idx, : self.device_buffer_size
@@ -1346,6 +1359,10 @@ class HiSparseCoordinator:
 
     def release_request(self, req: Req):
         """Free what a request holds here, whether finished, aborted or retracted."""
+        if self.is_dsv4_hisparse:
+            self.token_to_kv_pool_allocator.prefill_claims.pop(
+                req.kv.req_pool_idx, None
+            )
         if req.hisparse_staging:
             self._release_staging(req)
             return

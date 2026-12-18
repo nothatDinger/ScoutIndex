@@ -154,6 +154,333 @@ class TestDeepSeekV4HiSparseAllocator(CustomTestCase):
             allocator.full_to_hisparse_device_index_mapping[compressed].any()
         )
 
+    def test_decode_crosses_page_with_no_spare_c4(self):
+        from sglang.srt.mem_cache.capacity import check_decode_capacity
+
+        allocator, locs, _, _ = self._one_page_request()
+        c4 = allocator.hisparse_attn_allocator
+        c4.alloc(c4.available_size())
+        self.assertEqual(c4.available_size(), 0)
+        self.assertEqual(allocator.available_size(), 0)
+        self.assertTrue(check_decode_capacity(None, allocator, num_tokens=256))
+        lengths = torch.tensor([257])
+        self.assertIsNotNone(allocator.alloc_decode(lengths, lengths, locs[-1:]))
+        self.assertEqual(c4.available_size(), 0)
+        logical = allocator.logical_attn_allocator
+        logical.alloc(logical.available_size())
+        self.assertFalse(check_decode_capacity(None, allocator, num_tokens=256))
+
+    def _shared_allocator(self, limit=None, counts=(1, 2, 1)):
+        from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+        from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+        from sglang.srt.mem_cache.dsv4_shared_pool import SharedLayout
+
+        override = get_context().override_server_args(
+            page_size=256, disable_radix_cache=True
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        layout = SharedLayout(counts, (1, 2, 1), (1728, 149760, 37440))
+        full, swa, c4 = (
+            layout.virtual_pages(i) * p for i, p in enumerate((256, 256, 64))
+        )
+        pool = DeepSeekV4TokenToKVPool(
+            max_num_reqs=4,
+            full_size=full,
+            swa_size=swa,
+            c4_size=c4,
+            c128_size=full // 128,
+            c4_state_pool_size=swa // 256 * 16,
+            c128_state_pool_size=640,
+            page_size=256,
+            swa_page_size=256,
+            dtype=torch.float8_e4m3fn,
+            c4_state_dtype=torch.float32,
+            c128_state_dtype=torch.float32,
+            qk_nope_head_dim=448,
+            qk_rope_head_dim=64,
+            indexer_head_dim=128,
+            layer_num=2,
+            device="cpu",
+            enable_memory_saver=False,
+            compression_ratios=[4, 128],
+            enable_hisparse=True,
+            hisparse_blocks=layout.counts,
+            hisparse_live_limit=limit,
+        )
+        logical = SWATokenToKVPoolAllocator(
+            full, swa, 256, pool.dtype, "cpu", pool, False
+        )
+        result = DeepSeekV4HiSparseTokenToKVPoolAllocator(logical)
+        result.padded_buffer_size = 1088
+        return result
+
+    def test_shared_cross_pool_ownership(self):
+        allocator = self._shared_allocator()
+        arena = allocator.shared_blocks
+        pool = allocator.get_kvcache()
+        main, swa, c4 = arena.pools
+        views = (
+            pool.c128_kv_pool.kv_buffer,
+            pool.swa_kv_pool.kv_buffer,
+            pool.c4_kv_pool.kv_buffer,
+        )
+        pointers = [v.data_ptr() for layers in views for v in layers]
+        for role, layers in enumerate(views):
+            for buf in layers:
+                self.assertTrue(buf.is_contiguous())
+                self.assertEqual(
+                    buf.untyped_storage().data_ptr(), arena.storage.data_ptr()
+                )
+                buf[0].fill_(role + 1)
+
+        # Leave a live page in SWA, and borrow its other complete block.
+        live = swa.alloc(256)
+        row = int(live[0]) // 256
+        for layer in views[1]:
+            layer[row].fill_(91)
+        self.assertTrue(arena.ensure(swa=256, c4=1600))
+        self.assertEqual(arena.transfers, 1)
+        self.assertEqual(arena.capacity(2), 3072)
+        slots = c4.alloc(3072)
+        views[2][0].index_fill_(0, slots[::64] // 64, 37)
+        for layer in views[1]:
+            self.assertTrue(torch.all(layer[row] == 91))
+        for role, layers in enumerate(views):
+            for buf in layers:
+                self.assertTrue(torch.all(buf[0] == role + 1))
+        # No transaction can take a partly occupied block.
+        snapshot = [p.free_pages.clone() for p in arena.pools]
+        self.assertFalse(arena.ensure(full=arena.capacity(0) + 256))
+        for p, pages in zip(arena.pools, snapshot):
+            torch.testing.assert_close(p.free_pages, pages)
+        c4.free(slots)
+        self.assertTrue(arena.ensure(full=arena.capacity(0) + 256))
+        self.assertEqual(arena.transfers, 2)
+        ids = main.alloc(main.available_size())
+        views[0][0].index_fill_(0, ids[::256] // 256, 42)
+        for layer in views[1]:
+            self.assertTrue(torch.all(layer[row] == 91))
+        self.assertEqual(pointers, [v.data_ptr() for layers in views for v in layers])
+        allocator.clear()
+        self.assertEqual(tuple(arena.owners), (0, 1, 1, 2))
+        for role, p in enumerate(arena.pools):
+            self.assertEqual(p.available_size(), arena.capacity(role))
+
+    def test_shared_actual_decode_and_live_cap(self):
+        from sglang.srt.mem_cache.capacity import check_decode_capacity
+
+        allocator = self._shared_allocator(limit=512)
+        arena = allocator.shared_blocks
+        lens = torch.tensor([256])
+        zero = torch.tensor([0])
+        locs = allocator.alloc_extend(zero, zero, lens, lens, torch.tensor([-1]), 256)
+        compressed = allocator.hisparse_kvcache.translate_loc_from_full_to_compressed(
+            locs
+        )
+        buffer = allocator.alloc_device_buffer(compressed, 1088)
+        self.assertEqual(len(torch.unique(buffer)), 1088)
+        self.assertTrue(check_decode_capacity(None, allocator, num_tokens=256))
+        self.assertIsNotNone(allocator.alloc_decode(lens + 1, lens + 1, locs[-1:]))
+        self.assertEqual(arena.full_headroom(), 0)
+        self.assertFalse(check_decode_capacity(None, allocator, num_tokens=256))
+        self.assertIsNone(allocator.alloc_decode(lens + 257, lens + 257, locs[-1:]))
+        self.assertEqual(arena.transfers, 0)
+
+    def test_shared_fragmented_and_deferred_frees_cannot_be_borrowed(self):
+        allocator = self._shared_allocator()
+        arena = allocator.shared_blocks
+        main, swa, c4 = arena.pools
+        # Four free SWA pages, split across two three-page blocks.
+        taken = swa.alloc(6 * 256).reshape(6, 256)
+        swa.free(taken[[1, 2, 4, 5]].flatten())
+        demand = {"full": main.available_size(), "c4": c4.available_size() + 64}
+        before = tuple(arena.owners)
+        self.assertFalse(arena.ensure(**demand))
+        swa.free_group_begin()
+        swa.free(taken[0])
+        self.assertFalse(arena.ensure(**demand))
+        self.assertEqual(tuple(arena.owners), before)
+        swa.free_group_end()
+        self.assertTrue(arena.ensure(**demand))
+        self.assertEqual(arena.transfers, 1)
+        used = allocator.swa_capacity_and_available(full_capacity=0, swa_capacity=0)
+        self.assertEqual(used[1][0] - used[1][1], 256)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA Graph replay requires CUDA")
+    def test_shared_cuda_graph_reuses_borrowed_page(self):
+        from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+        from sglang.srt.mem_cache.dsv4_shared_pool import SharedKVBlocks, SharedLayout
+
+        layout = SharedLayout((1, 2, 1), (1, 2, 1), (1728, 149760, 37440))
+        arena = SharedKVBlocks(layout, "cuda")
+        main, swa, c4 = [
+            PagedTokenToKVPoolAllocator(
+                layout.virtual_pages(i) * p, p, torch.uint8, "cuda", None, False
+            )
+            for i, p in enumerate((256, 256, 64))
+        ]
+        arena.bind(
+            SimpleNamespace(full_attn_allocator=main, swa_attn_allocator=swa), c4
+        )
+        view = arena.views(2, 1, layout.virtual_pages(2) + 4, 37440)[0]
+        ptr = view.data_ptr()
+        ids = c4.alloc(1536)
+        idx = (ids[:1] // 64).clone()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            view.index_fill_(0, idx, 73)
+        self.assertTrue(arena.ensure(full=256, swa=256, c4=64))
+        idx.copy_(c4.alloc(64)[:1] // 64)
+        graph.replay()
+        self.assertEqual(ptr, view.data_ptr())
+        self.assertTrue(torch.all(view[idx] == 73).item())
+
+    def test_shared_prefill_reserves_staging_and_short_buffers(self):
+        allocator = self._shared_allocator(counts=(1, 3, 1))
+        arena = allocator.shared_blocks
+        tree = MagicMock(sliding_window_size=128)
+        tree.window_evictable_size.return_value = 0
+        budget = allocator.create_prefill_budget(tree)
+
+        def fits(n):
+            return budget.check_prefill(
+                extend_input_len=n,
+                input_tokens=n,
+                max_new_tokens=256,
+                total_tokens=n + 256,
+                chunk_limit=256,
+            )[0]
+
+        self.assertTrue(fits(64))
+        budget.reserve(256, 256)
+        self.assertEqual(budget.c4_offset, 1088)
+        self.assertTrue(fits(64))
+        self.assertGreater(arena.transfers, 0)
+        allocator.record_prefill(1, 256, 4096)
+        self.assertEqual(allocator.pending_c4(), 1024)
+        allocator.record_prefill(1, 4096, 4096)
+        self.assertEqual(allocator.pending_c4(), 64)
+        self.assertFalse(fits(65536))
+        self.assertTrue(budget.unschedulable)
+        allocator.clear()
+        self.assertEqual(allocator.pending_c4(), 0)
+
+    def test_long_prefill_holds_exactly_one_reserved_c4_page(self):
+        allocator = self._shared_allocator(counts=(1, 1, 2))
+        c4 = allocator.hisparse_attn_allocator
+        for n in (1025, 1033, 1088, 1089, 1152, 1367):
+            with self.subTest(compressed_tokens=n):
+                allocator.clear()
+                capacity = c4.available_size()
+                physical = c4.alloc((n + 63) // 64 * 64)[:n]
+                logical = torch.arange(64, 64 + n)
+                allocator.full_to_hisparse_device_index_mapping[logical] = physical
+                hot = allocator.alloc_device_buffer(logical, 1088)
+                torch.testing.assert_close(hot[:1024], physical[:1024])
+                self.assertEqual(hot[1024], physical[-1])
+                self.assertEqual(len(hot.unique()), 1088)
+                self.assertEqual((hot // 64).unique().numel(), 17)
+                self.assertEqual(c4.available_size(), capacity - 1088)
+                allocator.free_hisparse_indices(hot)
+                self.assertEqual(c4.available_size(), capacity)
+
+    def test_shared_pd_admission_reserves_inflight_host_transfers(self):
+        from sglang.srt.disaggregation.decode import (
+            DecodePreallocQueue,
+            alloc_for_decode_prealloc_hisparse,
+        )
+
+        allocator = self._shared_allocator(limit=2048)
+        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        queue.token_to_kv_pool_allocator = allocator
+        queue.scheduler = SimpleNamespace(enable_hisparse=True, last_batch=None)
+        queue._need_space_for_single_req = lambda _: 0
+        budget = queue._allocatable_token_budgets(
+            reserved_tokens=256, count_retracted=False
+        )
+        self.assertEqual(budget, -256)
+        self.assertEqual(queue._window_footprint(256, 1), 257)
+        self.assertEqual(queue._window_footprint(256, 4096), 768)
+        (window,) = allocator.window_pool_names()
+        queue.scheduler.running_batch = SimpleNamespace(reqs=[])
+        queue.tree_cache = MagicMock()
+        queue.tree_cache.window_evictable_size.return_value = 0
+        queue._storage = MagicMock()
+        queue._storage.return_value.retained_window_lengths.return_value = {window: 128}
+        windows = queue._window_allocatable_token_budgets(
+            n_active=1, reserved_tokens=256, count_retracted=False
+        )
+        self.assertEqual(windows, {window: -128})
+        demand = KVDemand(512, {window: 256})
+        self.assertTrue(allocator.prealloc_ceiling_fits(demand))
+        self.assertFalse(allocator.prealloc_ceiling_fits(KVDemand(2304, {window: 256})))
+
+        def fits():
+            return allocator.prealloc_fits(
+                demand,
+                evictable={},
+                full_budget_tokens=budget,
+                window_budget_tokens=windows,
+            )
+
+        arena = allocator.shared_blocks
+        for i in range(2):
+            self.assertTrue(fits())
+            req = SimpleNamespace(kv=ReqKvInfo(req_pool_idx=i))
+            locs = alloc_for_decode_prealloc_hisparse(
+                allocator, req=req, fill_len=512, uses_swa_tail=True, swa_tail_len=256
+            )
+            self.assertEqual(len(locs), 512)
+            self.assertEqual(allocator.pending_c4(), (i + 1) * 1088)
+        # Only one C4 block was initially available. Both transfers have
+        # destinations in host memory and both must still get a hot buffer.
+        self.assertEqual(arena.transfers, 1)
+        self.assertFalse(fits())
+        self.assertFalse(
+            allocator.check_decode_capacity(num_tokens=512, tree_cache=None)
+        )
+        for i in range(2):
+            indices = torch.empty(0, dtype=torch.int64)
+            self.assertEqual(len(allocator.alloc_device_buffer(indices, 1088)), 1088)
+            del allocator.prefill_claims[i]
+        self.assertEqual(allocator.pending_c4(), 0)
+
+    def test_shared_pd_registration_keeps_layer_bases(self):
+        from sglang.srt.disaggregation.mooncake.buffers import (
+            BufferKind,
+            MooncakeBufferKey,
+        )
+        from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
+
+        allocator = self._shared_allocator()
+        pool = allocator.get_kvcache()
+        backing = allocator.shared_blocks.storage
+        engine = MagicMock()
+        engine.batch_transfer_sync.return_value = 0
+        transport = MooncakeTransport(
+            engine=engine, shared_region=(backing.data_ptr(), backing.nbytes)
+        )
+        kv = MooncakeBufferKey(BufferKind.KV, 0)
+        state = MooncakeBufferKey(BufferKind.STATE, 0)
+        full = pool.c128_kv_pool.kv_buffer[0]
+        swa = pool.swa_kv_pool.kv_buffer[0]
+        transport.register(kv, full.data_ptr(), full.nbytes, 0)
+        transport.register(state, swa.data_ptr(), swa.nbytes, 0)
+        engine.batch_register.assert_called_once_with(
+            [backing.data_ptr()], [backing.nbytes]
+        )
+        remote = transport.import_registration(session_id="peer", bases={state: 9000})
+        transport.write(remote, state, state, np.array([[4, 8, 16]], dtype=np.uint64))
+        self.assertEqual(
+            engine.batch_transfer_sync.call_args.args[1:4],
+            ([swa.data_ptr() + 4], [9008], [16]),
+        )
+        transport.deregister([kv])
+        engine.batch_deregister.assert_not_called()
+        transport.deregister([state])
+        engine.batch_deregister.assert_called_once_with([backing.data_ptr()])
+
     def test_free_returns_c4_slots(self):
         """Freeing a request's logical row must return the C4 HiSparse slots its
         compressed tokens were mapped to."""

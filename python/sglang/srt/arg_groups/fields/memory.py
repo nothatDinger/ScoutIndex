@@ -307,7 +307,14 @@ class Memory(msgspec.Struct):
     hisparse_config: A[
         Optional[str],
         Arg(
-            help='A dictionary in JSON string format for hierarchical sparse attention configuration. Example: \'{"top_k": 2048, "device_buffer_size": 4096, "host_to_device_ratio": 2}\'',
+            help=(
+                'HiSparse JSON, e.g. \'{"top_k":2048,"device_buffer_size":4096,"host_to_device_ratio":2}\'. '
+                'Paged DeepSeek V4 also accepts pool_mode "auto" (size by concurrency) '
+                'or "shared" (share HBM blocks, PP=1, combined or Mooncake PD decode). '
+                "Specify target_context_len (input plus output), target_prompt_len "
+                "and prefill_requests. PD decode reserves no prefill staging. "
+                'The default "ratio" uses host_to_device_ratio.'
+            ),
             aliases=["--hierarchical-sparse-attention-extra-config"],
         ),
     ] = None

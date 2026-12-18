@@ -1958,6 +1958,103 @@ class TestSWAPoolFloor(CustomTestCase):
                 0.1 * cfg.bytes_per_swa_token + 585 / 4 + 864 / 128 + 132 / 4,
             )
 
+    def _scout_config(
+        self, mode="auto", requests=32, role="null", extra_slots=0, **extra
+    ):
+        import json
+
+        from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
+
+        runner = _make_model_runner(
+            self,
+            num_layers=4,
+            page_size=256,
+            sliding_window_size=128,
+            enable_hisparse=True,
+            disable_radix_cache=True,
+            chunked_prefill_size=4096,
+            max_running_requests=requests,
+            disaggregation_mode=role,
+        )
+        runner.device = "cuda"
+        runner.kv_cache_dtype_str = "fp8_e4m3"
+        cfg = runner.model_config
+        cfg.qk_nope_head_dim, cfg.index_head_dim, cfg.window_size = 448, 128, 128
+        cfg.context_len = 65536
+        cfg.compress_ratios = [4, 128, 4, 128]
+        cfg.hf_config.architectures = ["DeepseekV4ForCausalLM"]
+        cfg.hf_config.model_type, cfg.hf_config.hidden_size = "deepseek_v4", 4096
+        cfg.hf_config.kv_source_layer_ids = []
+        options = {
+            "pool_mode": mode,
+            "target_context_len": 36864,
+            "target_prompt_len": 32768,
+            "top_k": 512,
+            "device_buffer_size": 1024,
+            **extra,
+        }
+        _publish_config(
+            self,
+            dsv4_attn_backend="flashmla",
+            enable_hisparse=True,
+            page_size=256,
+            disable_radix_cache=True,
+            max_running_requests=requests,
+            chunked_prefill_size=4096,
+            disaggregation_mode=role,
+            disaggregation_decode_extra_slots=extra_slots,
+            hisparse_config=json.dumps(options),
+        )
+        return DSV4PoolConfigurator(runner)
+
+    def test_scout_request_sizing_and_token_clamp(self):
+        cfg = self._scout_config(prefill_requests=2, host_to_device_ratio=77)
+        plan = cfg.calculate_pool_sizes(2**30, 256)
+        self.assertEqual(plan.max_running_requests, 32)
+        self.assertEqual(plan.c4_max_total_num_tokens, 30 * 1088 + 2 * 8192)
+        self.assertEqual(plan.full_max_total_num_tokens, 32 * (36864 + 256))
+        self.assertEqual(
+            plan.c4_state_pool_size,
+            plan.swa_max_total_num_tokens // 256 * cfg.ring_sizes[4],
+        )
+        smaller = cfg.calculate_pool_sizes_from_max_tokens(36864 * 8, 256)
+        self.assertEqual(smaller.max_running_requests, 8)
+        self.assertEqual(smaller.c4_max_total_num_tokens, 6 * 1088 + 2 * 8192)
+        self.assertLess(smaller.swa_max_total_num_tokens, plan.swa_max_total_num_tokens)
+        with self.assertRaisesRegex(RuntimeError, "cannot fit"):
+            cfg.calculate_pool_sizes(1, 256)
+
+    def test_scout_largest_feasible_concurrency(self):
+        for mode in ("auto", "shared"):
+            with self.subTest(mode=mode):
+                cfg = self._scout_config(mode, requests=None)
+                policy = cfg.hisparse_policy
+                cost, _ = policy._plan(cfg, 16, 2**40)
+                plan = cfg.calculate_pool_sizes(cost, 256)
+                self.assertEqual(plan.max_running_requests, 16)
+                self.assertEqual(
+                    cfg.calculate_pool_sizes(cost - 1, 256).max_running_requests, 15
+                )
+                self.assertEqual(plan.hisparse_blocks is not None, mode == "shared")
+
+    def test_scout_pd_has_no_prefill_staging(self):
+        cfg = self._scout_config(role="decode")
+        result = cfg.calculate_pool_sizes(2**30, 256)
+        self.assertEqual(result.c4_max_total_num_tokens, 32 * 1088)
+        cfg = self._scout_config(
+            mode="shared", role="decode", prefill_requests=8, extra_slots=5
+        )
+        plan = cfg.calculate_pool_sizes(2**30, 256)
+        self.assertEqual(cfg.hisparse_policy.staging, 0)
+        self.assertEqual(plan.hisparse_blocks[2], (37 * 1088 + 1535) // 1536)
+        finalized = cfg.finalize_with_max_running_requests(plan)
+        self.assertEqual(finalized.c128_state_pool_size % 38, 0)
+        self.assertGreaterEqual(finalized.c128_state_pool_size, 38)
+        with self.assertRaisesRegex(ValueError, "PD prefill"):
+            self._scout_config(mode="shared", role="prefill")
+        with self.assertRaisesRegex(ValueError, "multiple"):
+            self._scout_config(device_buffer_size=513)
+
     def test_dsv4_flash_hisparse_offload_returns_index_bytes_to_kv(self):
         from sglang.srt.environ import envs
         from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator

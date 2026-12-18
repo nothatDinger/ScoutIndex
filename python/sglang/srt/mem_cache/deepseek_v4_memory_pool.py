@@ -50,6 +50,7 @@ from sglang.srt.mem_cache.deepseek_v4_buffer_info import (
 )
 from sglang.srt.mem_cache.deepseek_v4_compress_state import CompressStatePool
 from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo
+from sglang.srt.mem_cache.dsv4_shared_pool import SharedKVBlocks, SharedLayout
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.memory_pool import KVCache
 from sglang.srt.runtime_context import get_exec, get_platform, get_spec
@@ -264,6 +265,7 @@ class DeepSeekV4SingleKVPool(KVCache):
         end_layer: Optional[int] = None,
         kv_layout: Union[str, KVLayout] = KVLayout.V4,
         global_page_size: Optional[int] = None,
+        shared_blocks: SharedKVBlocks | None = None,
     ):
         super().__init__(
             size,
@@ -286,7 +288,22 @@ class DeepSeekV4SingleKVPool(KVCache):
         # V4 keeps its 64 RoPE dims in bf16; the V4.1 layouts quantize them too.
         self.rope_storage_dtype = torch.bfloat16
         self.k_with_scale_buffer_dtype = torch.int8
-        self._create_buffers()
+        if shared_blocks is None:
+            self._create_buffers()
+        else:
+            if self.kv_layout is not KVLayout.V4 or self.store_dtype != torch.uint8:
+                raise ValueError("Shared HiSparse requires V4 uint8 page storage")
+            self.kv_cache_total_dim = self.get_bytes_per_token()
+            self.bytes_per_page_padded = self.kv_layout.page_bytes(self.page_size)
+            role = {2: 0, 256: 1, 64: 2}[self.page_size]
+            self.kv_buffer = shared_blocks.views(
+                role,
+                self.layer_num,
+                _num_dsv4_physical_kv_pages(
+                    self.size, self.page_size, self.global_page_size
+                ),
+                self.bytes_per_page_padded,
+            )
 
     def paged_buffer_info(self) -> DSV4PagedBufferInfo:
         return DSV4PagedBufferInfo.from_buffers(
@@ -473,6 +490,7 @@ class HiSparseC4DevicePool(HiSparseDevicePoolMappingMixin, DeepSeekV4SingleKVPoo
         end_layer: int | None = None,
         kv_layout: Union[str, KVLayout] = KVLayout.V4,
         global_page_size: int | None = None,
+        shared_blocks: SharedKVBlocks | None = None,
     ):
         super().__init__(
             size,
@@ -487,6 +505,7 @@ class HiSparseC4DevicePool(HiSparseDevicePoolMappingMixin, DeepSeekV4SingleKVPoo
             end_layer,
             global_page_size=global_page_size,
             kv_layout=kv_layout,
+            shared_blocks=shared_blocks,
         )
         # The HiSparse transfer kernels hardcode the V4 token layout.
         assert self.kv_layout is KVLayout.V4, (
@@ -1095,6 +1114,8 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         kv_layout: Union[str, KVLayout] = KVLayout.V4,
         compressed_kv_layout: Optional[str] = None,
         offload_c4_indexer: bool = False,
+        hisparse_blocks: tuple[int, int, int] | None = None,
+        hisparse_live_limit: int | None = None,
     ):
         super().__init__(
             swa_size,
@@ -1218,6 +1239,29 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             self._stage_end = len(compression_ratios)
         self.stage_layer_ids = tuple(range(self._stage_start, self._stage_end))
         stage_ratios = compression_ratios[self._stage_start : self._stage_end]
+        self.shared_blocks = None
+        if hisparse_blocks is not None:
+            if (
+                not enable_hisparse
+                or self._unified_kv
+                or self.uniform_fp8
+                or page_size != 256
+            ):
+                raise ValueError("Shared HiSparse requires paged DSV4 FlashMLA")
+            layout = SharedLayout(
+                hisparse_blocks,
+                (stage_ratios.count(128), len(stage_ratios), stage_ratios.count(4)),
+                tuple(KVLayout.V4.page_bytes(p) for p in (2, 256, 64)),
+            )
+            with (
+                self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE),
+                (
+                    torch.cuda.use_mem_pool(self.custom_mem_pool)
+                    if self.custom_mem_pool
+                    else nullcontext()
+                ),
+            ):
+                self.shared_blocks = SharedKVBlocks(layout, device, hisparse_live_limit)
 
         assert page_size % swa_page_size == 0
         self.sliding_window = sliding_window
@@ -1921,6 +1965,11 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             enable_memory_saver,
             global_page_size=global_page_size,
             kv_layout=kv_layout,
+            **(
+                {"shared_blocks": self.shared_blocks}
+                if getattr(self, "shared_blocks", None) is not None
+                else {}
+            ),
         )
 
     def _window_kv_layout(self) -> KVLayout:

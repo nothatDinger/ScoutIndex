@@ -392,7 +392,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
         self.init_engine()
-        self.transport = MooncakeTransport(engine=self.engine)
+        self.transport = MooncakeTransport(
+            engine=self.engine, shared_region=self.kv_args.shared_kv_region
+        )
         # Staging rings and DCP pack buffers by base address: they reach
         # register_fn as bare (ptr, size), and their senders hold that base.
         self._staging_keys: Dict[int, MooncakeBufferKey] = {}

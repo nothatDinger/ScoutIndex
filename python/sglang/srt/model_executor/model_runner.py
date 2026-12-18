@@ -1708,6 +1708,11 @@ class ModelRunner:
         """Return the max token pool size considering hybrid swa and hisparse settings."""
         if self.enable_hisparse:
             # HiSparse uses the host-backed full pool capacity.
+            if (
+                getattr(self.token_to_kv_pool_allocator, "shared_blocks", None)
+                is not None
+            ):
+                return self.token_to_kv_pool_allocator.shared_blocks.live_limit
             size_full = getattr(self.token_to_kv_pool_allocator, "size_full", None)
             if size_full is not None:
                 return size_full

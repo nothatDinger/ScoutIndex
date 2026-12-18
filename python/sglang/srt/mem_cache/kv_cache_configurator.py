@@ -358,6 +358,7 @@ class _PoolSizes(msgspec.Struct, frozen=True, kw_only=True):
     c128_state_dtype: Optional[torch.dtype]
     unified_memory_pool_bytes: Optional[int] = None
     unified_total_bytes: Optional[int] = None
+    hisparse_blocks: tuple[int, int, int] | None = None
 
 
 def host_only_mamba_checkpoint() -> bool:
@@ -513,6 +514,11 @@ class KVCacheConfigurator:
         full_capacity: Optional[int],
         swa_capacity: Optional[int],
     ) -> int:
+        if (
+            isinstance(allocator, DeepSeekV4HiSparseTokenToKVPoolAllocator)
+            and allocator.shared_blocks is not None
+        ):
+            return allocator.shared_blocks.live_limit
         if get_memory().enable_unified_memory:
             capacity = allocator.size_full
             max_total_tokens = get_schedule().max_total_tokens
@@ -752,6 +758,7 @@ class KVCacheConfigurator:
             c4_state_dtype=c4_state_dtype,
             c128_state_dtype=c128_state_dtype,
             unified_total_bytes=config.unified_total_bytes,
+            hisparse_blocks=None if self.is_draft_worker else config.hisparse_blocks,
         )
 
     def _init_pools(
@@ -1881,6 +1888,8 @@ class KVCacheConfigurator:
                 current_platform, subsystem="the DeepSeek-V4 KV pool"
             )
             token_to_kv_pool = self._build_dsv4_kv_pool(
+                hisparse_blocks=sizes.hisparse_blocks,
+                hisparse_live_limit=sizes.max_total_num_tokens,
                 max_running_requests=sizes.max_running_requests,
                 full_max_total_num_tokens=sizes.full_max_total_num_tokens,
                 swa_max_total_num_tokens=sizes.swa_max_total_num_tokens,
@@ -2144,6 +2153,8 @@ class KVCacheConfigurator:
     def _build_dsv4_kv_pool(
         self,
         *,
+        hisparse_blocks: tuple[int, int, int] | None = None,
+        hisparse_live_limit: int | None = None,
         max_running_requests: int,
         full_max_total_num_tokens: int,
         swa_max_total_num_tokens: Optional[int],
@@ -2201,6 +2212,11 @@ class KVCacheConfigurator:
                     )
                 ),
             )
+            if hisparse_blocks is not None:
+                kv_layout_kwargs.update(
+                    hisparse_blocks=hisparse_blocks,
+                    hisparse_live_limit=hisparse_live_limit,
+                )
             if self.model_config.mla_layer_ids:
                 from sglang.srt.mem_cache.ernie55_memory_pool import (
                     Ernie5_5TokenToKVPool,
@@ -3579,9 +3595,10 @@ class KVCacheConfigurator:
             config.mem_fraction_static = get_schedule().mem_fraction_static
             get_foundry_adapter().record_memory_pool_config(config)
             return config
-        config.max_running_requests = self.resolve_max_num_reqs(
-            config.max_total_num_tokens
-        )
+        if config.max_running_requests is None:
+            config.max_running_requests = self.resolve_max_num_reqs(
+                config.max_total_num_tokens
+            )
         configurator = create_memory_pool_configurator(self)
         config = configurator.finalize_with_max_running_requests(config)
         config.mem_fraction_static = get_schedule().mem_fraction_static

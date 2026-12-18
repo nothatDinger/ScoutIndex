@@ -1931,7 +1931,7 @@ class PrefillAdder:
             cached_tokens=req.prefix_len,
         )
         if not fits:
-            return AddReqResult.NO_TOKEN
+            return self._refused()
 
         def add_req_state(r, insert_sort=False):
             new_token_ratio = (
