@@ -209,7 +209,13 @@ For example, on a Linux NVIDIA CUDA server running DeepSeek-V4-Flash with FlashM
 
 With PP=1, you can use `shared` to let Full (C128), SWA, and C4 borrow completely free GPU memory blocks within each rank. Use Mooncake for shared PD decode. Both `auto` and `shared` ignore `host_to_device_ratio` for pool sizing.
 
-Check `requests` and `live_tokens` in the `HiSparse sizing` startup log. Shared pools can have sparse page IDs, so the Full address span can exceed the live token capacity. With index offload, each rank allocates its pinned host index and GPU staging buffers across that span. Compare `index_host_bytes` and `index_staging_bytes` against `auto` before choosing `shared`.
+For a mix of long and short requests, change `pool_mode` to `shared` and add `"min_context_len": 2048` to the example. The planner estimates how many 2,048-token requests could run by borrowing idle Full blocks for SWA and C4. This setting defaults to `target_context_len`. It affects sizing only. Requests can be shorter, and `--max-running-requests` still caps concurrency.
+
+Check the `HiSparse sizing` startup log for each rank.
+
+- `target_requests` gives the planned concurrency at `target_context_len`. `max_running_requests` includes extra slots for short requests. Actual admission depends on the lengths in the batch and the availability of completely free blocks.
+- `live_tokens` limits the Full tokens that can coexist with SWA and C4. Shared pools can have sparse page IDs, so the Full address span can exceed this limit.
+- With index offload, each rank allocates its pinned host index and GPU staging buffers across the Full address span. Compare `index_host_bytes` and `index_staging_bytes` against `auto` before choosing `shared`.
 
 ### Shared-index prefetch (automatic)
 

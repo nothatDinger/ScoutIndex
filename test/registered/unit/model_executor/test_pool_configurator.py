@@ -1980,7 +1980,7 @@ class TestSWAPoolFloor(CustomTestCase):
         runner.kv_cache_dtype_str = "fp8_e4m3"
         cfg = runner.model_config
         cfg.qk_nope_head_dim, cfg.index_head_dim, cfg.window_size = 448, 128, 128
-        cfg.context_len = 65536
+        cfg.context_len = extra.pop("model_context_len", 65536)
         cfg.compress_ratios = [4, 128, 4, 128]
         cfg.hf_config.architectures = ["DeepseekV4ForCausalLM"]
         cfg.hf_config.model_type, cfg.hf_config.hidden_size = "deepseek_v4", 4096
@@ -2061,10 +2061,14 @@ class TestSWAPoolFloor(CustomTestCase):
         # This fixture has two CSA layers. Both resident and offloaded
         # decode therefore allocate two layers of keys, but only the latter
         # also needs page lists, flags and separate prefill copies.
-        for mode in ("auto", "shared"):
+        for mode, min_context, prefill_requests in (
+            ("auto", 36864, 2),
+            ("shared", 36864, 2),
+            ("shared", 2048, 17),
+        ):
             for role in ("null", "decode"):
                 with (
-                    self.subTest(mode=mode, role=role),
+                    self.subTest(mode=mode, role=role, min_context=min_context),
                     envs.SGLANG_DSV4_KV_LAYOUT.override("v4"),
                 ):
                     costs = {}
@@ -2073,11 +2077,18 @@ class TestSWAPoolFloor(CustomTestCase):
                             not offload
                         ):
                             cfg = self._dsv4_hisparse_config(
-                                mode, role=role, prefill_requests=2
+                                mode,
+                                role=role,
+                                requests=17,
+                                min_context_len=min_context,
+                                prefill_requests=prefill_requests,
                             )
                             costs[offload], plan = cfg.hisparse_policy._plan(
-                                cfg, 4, 2**40
+                                cfg, 16, 2**40
                             )
+                    # Short requests can borrow blocks up to the operator's cap.
+                    expected = 17 if min_context == 2048 else 16
+                    self.assertEqual(plan.max_running_requests, expected)
                     span = plan.full_max_total_num_tokens
                     if mode == "shared":
                         self.assertGreater(span, plan.max_total_num_tokens)
@@ -2087,8 +2098,60 @@ class TestSWAPoolFloor(CustomTestCase):
                         cfg._get_index_staging_bytes(span),
                         pages * 2 * 64 * 132 + metadata,
                     )
-                    prefill = 0 if role == "decode" else 2 * (128 + 1) * 64 * 132 * 2
+                    prefill = (
+                        0
+                        if role == "decode"
+                        else prefill_requests * (128 + 1) * 64 * 132 * 2
+                    )
                     self.assertEqual(costs[True] - costs[False], metadata + prefill)
+
+    def test_dsv4_hisparse_shared_burst_concurrency_and_tight_live_limit(self):
+        budget = 2 * 2**30
+        base_cfg = self._dsv4_hisparse_config(
+            mode="shared",
+            requests=None,
+            model_context_len=131072,
+            target_context_len=36864,
+            target_prompt_len=32768,
+        )
+        base_plan = base_cfg.calculate_pool_sizes(budget, 256)
+
+        burst_cfg = self._dsv4_hisparse_config(
+            mode="shared",
+            requests=None,
+            model_context_len=131072,
+            target_context_len=36864,
+            target_prompt_len=32768,
+            min_context_len=2048,
+        )
+        burst_plan = burst_cfg.calculate_pool_sizes(budget, 256)
+
+        self.assertGreater(
+            burst_plan.max_running_requests, base_plan.max_running_requests
+        )
+        total_blocks = sum(burst_plan.hisparse_blocks)
+        max_per_req = 131072 + 256
+        # Tight live_limit must be strictly below the naive unreachable upper bounds.
+        self.assertLess(
+            burst_plan.max_total_num_tokens,
+            burst_plan.max_running_requests * max_per_req,
+        )
+        self.assertLess(
+            burst_plan.max_total_num_tokens,
+            total_blocks * 520 * 256,
+        )
+        with self.assertRaisesRegex(ValueError, "min_context_len <="):
+            self._dsv4_hisparse_config(
+                mode="shared",
+                target_context_len=36864,
+                min_context_len=65536,
+            )
+        with self.assertRaisesRegex(ValueError, "requires pool_mode 'shared'"):
+            self._dsv4_hisparse_config(
+                mode="auto",
+                target_context_len=36864,
+                min_context_len=4096,
+            )
 
     def test_dsv4_flash_hisparse_offload_returns_index_bytes_to_kv(self):
         from sglang.srt.environ import envs

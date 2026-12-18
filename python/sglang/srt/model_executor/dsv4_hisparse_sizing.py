@@ -20,6 +20,7 @@ class HiSparsePolicy:
     staging: int
     buffer: int
     top_k: int
+    min_context: int | None = None
     budget: int | None = None
 
     @classmethod
@@ -61,6 +62,11 @@ class HiSparsePolicy:
             raise ValueError(
                 "Require target_prompt_len <= target_context_len <= model context"
             )
+        min_context = positive("min_context_len", context)
+        if min_context > context:
+            raise ValueError("Require min_context_len <= target_context_len")
+        if mode != "shared" and min_context != context:
+            raise ValueError("HiSparse min_context_len requires pool_mode 'shared'")
         staging = (
             0
             if cfg.disaggregation_mode == "decode"
@@ -81,14 +87,15 @@ class HiSparsePolicy:
             raise ValueError(
                 "HiSparse device_buffer_size must cover the model index_topk"
             )
-        return cls(mode == "shared", context, prompt, staging, b, top_k)
+        return cls(mode == "shared", context, prompt, staging, b, top_k, min_context)
 
-    def _swa(self, cfg, requests, full):
+    def _swa(self, cfg, requests, full, *, prompt: int | None = None):
         from sglang.srt.model_executor.pool_configurator import compute_swa_request_cap
 
         p = cfg.page_size
         schedule = get_schedule()
         chunk = schedule.chunked_prefill_size
+        prompt_len = self.prompt if prompt is None else prompt
         tokens = compute_swa_request_cap(
             page_size=p,
             window=cfg.sliding_window_size,
@@ -96,26 +103,115 @@ class HiSparsePolicy:
             max_running_requests=requests,
             prefill_chunk_size=chunk
             if chunk and chunk > 0
-            else max(self.prompt, schedule.max_prefill_tokens or 0),
+            else max(prompt_len, schedule.max_prefill_tokens or 0),
         )
         tokens += cfg.swa_prefix_tails * (cfg.sliding_window_size + p)
         if cfg.operator_swa_ratio is not None:
             tokens = max(tokens, int(full * cfg.operator_swa_ratio))
         return ceil_align(tokens, p)
 
+    def _burst_requests(
+        self,
+        cfg,
+        base_requests: int,
+        total_blocks: int,
+        pages_per_block: tuple[int, int, int],
+        limit: int,
+    ) -> int:
+        """Largest short-request concurrency these shared blocks can run when
+        borrowing idle Full (C128) blocks into SWA and C4."""
+        min_ctx = self.min_context if self.min_context is not None else self.context
+        if not self.shared or min_ctx >= self.context:
+            return base_requests
+        p = cfg.page_size
+        c = p // 4
+        d = self.buffer + c
+        min_prompt = min(self.prompt, min_ctx)
+        peak = max(0, ceil_div(min_prompt, p) * c - d)
+        high = min(
+            cfg.requested_max_running_requests_per_worker or 4096,
+            limit // ceil_align(min_ctx, p),
+        )
+        if high <= base_requests:
+            return base_requests
+        low = base_requests
+        while low < high:
+            mid = (low + high + 1) // 2
+            full_m = min(limit, (ceil_align(min_ctx, p) + p) * mid)
+            swa_m = self._swa(cfg, mid, full_m, prompt=min_prompt)
+            c4_m = (cfg._get_num_req_slots(mid) - 1) * d + min(mid, self.staging) * peak
+            pages_m = (full_m // p, swa_m // p, c4_m // c)
+            need_blocks = sum(
+                (need + per - 1) // per for need, per in zip(pages_m, pages_per_block)
+            )
+            if need_blocks <= total_blocks:
+                low = mid
+            else:
+                high = mid - 1
+        return low
+
+    def _reachable_live_tokens(
+        self,
+        cfg,
+        *,
+        total_blocks: int,
+        slots: int,
+        initial_full: int,
+        pages_per_block: tuple[int, int, int],
+        limit: int,
+    ) -> int:
+        """Tight upper bound on simultaneously live Full tokens across ``1..slots-1``
+        active requests, accounting for the SWA and C4 blocks those requests hold."""
+        p = cfg.page_size
+        c = p // 4
+        d_pages = (self.buffer + c) // c
+        max_per_req = ceil_align(cfg.context_len, p) + p
+        short_cap = min(max_per_req, ceil_align(cfg.sliding_window_size, p) + p)
+        w_pages = max(1, ceil_div(cfg.sliding_window_size, p))
+        full_per_block = pages_per_block[0] * p
+        swa_per_block = pages_per_block[1]
+        c4_per_block = pages_per_block[2]
+        best = initial_full
+        for r in range(1, slots):
+            min_c4_pages = max(0, r - self.staging) * d_pages + min(r, self.staging)
+            min_c4_blk = ceil_div(min_c4_pages, c4_per_block)
+
+            def eval_k(k: int) -> tuple[int, int]:
+                tok = k * max_per_req + (r - k) * short_cap
+                swa_blk = ceil_div(r + k * (w_pages - 1), swa_per_block)
+                blk = max(0, total_blocks - swa_blk - min_c4_blk) * full_per_block
+                return tok, blk
+
+            if w_pages <= 1 or max_per_req <= short_cap:
+                tok, blk = eval_k(r)
+                best = max(best, min(tok, blk))
+                continue
+            lo, hi = 0, r
+            while lo < hi:
+                mid = (lo + hi) // 2
+                tok, blk = eval_k(mid)
+                if tok < blk:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            for k in (max(0, lo - 1), lo):
+                tok, blk = eval_k(k)
+                best = max(best, min(tok, blk))
+        return min(limit, best)
+
     def _plan(self, cfg, requests, limit):
         from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 
         p = cfg.page_size
         c = p // 4
-        slots = cfg._get_num_req_slots(requests)
+        base_slots = cfg._get_num_req_slots(requests)
         # Allow one extra page per request for the scheduler's paged reservation.
         full = min(limit, (ceil_align(self.context, p) + p) * requests)
         swa = self._swa(cfg, requests, full)
         d = self.buffer + c
         # A staged request reuses its prefill pages for its hot buffer.
         peak = max(0, ceil_div(self.prompt, p) * c - d)
-        c4 = (slots - 1) * d + min(requests, self.staging) * peak
+        c4 = (base_slots - 1) * d + min(requests, self.staging) * peak
         layers = (cfg.num_layers(128), cfg.num_swa_layers, cfg.num_layers(4))
         rows = (p // 128, p, c)
         page_bytes = tuple(
@@ -125,16 +221,26 @@ class HiSparsePolicy:
         pages = (full // p, swa // p, c4 // c)
         blocks = None
         live = full
+        max_requests = requests
+        slots = base_slots
         if self.shared:
             layout = SharedLayout.plan(layers, page_bytes, pages)
             blocks = layout.counts
-            kv_bytes = layout.nbytes
+            kv_bytes = layout.nbytes + layout.block_page_table_bytes
+            total_blocks = sum(blocks)
+            max_requests = self._burst_requests(
+                cfg, requests, total_blocks, layout.pages_per_block, limit
+            )
+            slots = cfg._get_num_req_slots(max_requests)
             # Virtual ids can be sparse. The host KV backing only needs to
-            # hold simultaneously live tokens, even with unused address space.
-            live = min(
-                limit,
-                requests * (ceil_align(cfg.context_len, p) + p),
-                sum(blocks) * layout.pages_per_block[0] * p,
+            # hold simultaneously live tokens reachable alongside SWA + C4.
+            live = self._reachable_live_tokens(
+                cfg,
+                total_blocks=total_blocks,
+                slots=slots,
+                initial_full=full,
+                pages_per_block=layout.pages_per_block,
+                limit=limit,
             )
             full, swa, c4 = (
                 layout.virtual_pages(i) * width for i, width in enumerate((p, p, c))
@@ -150,7 +256,7 @@ class HiSparsePolicy:
         ring = cfg.ring_sizes[4]
         c4_state = swa // p * ring
         state_per_swa = cfg.bytes_per_swa_token - layers[1] * page_bytes[1] / p
-        state_bytes = cfg._get_c128_state_fixed_bytes(requests)
+        state_bytes = cfg._get_c128_state_fixed_bytes(max_requests)
         state_bytes += ceil_div(c4_state + ring + 1, 4) * 4 * state_per_swa * p / ring
         index_bytes = (full // 4 + p) * cfg.indexer_bytes_per_token * layers[2]
         # DMA and kernel preloads address the full span, including sparse
@@ -162,7 +268,7 @@ class HiSparsePolicy:
             page_count = ceil_div(self.prompt, p)
             temp_slots = ((1 << (page_count - 1).bit_length()) + 1) * c
             index_bytes += (
-                min(requests, self.staging)
+                min(max_requests, self.staging)
                 * temp_slots
                 * cfg.host_indexer_bytes_per_token
                 * layers[2]
@@ -180,7 +286,7 @@ class HiSparsePolicy:
         cost = int(kv_bytes + state_bytes + index_bytes + metadata)
         config = MemoryPoolConfig(
             max_total_num_tokens=live,
-            max_running_requests=requests,
+            max_running_requests=max_requests,
             full_max_total_num_tokens=full,
             swa_max_total_num_tokens=swa,
             c4_max_total_num_tokens=c4,
@@ -214,12 +320,15 @@ class HiSparsePolicy:
             )
         cost, config = self._plan(cfg, low, limit)
         logger.info(
-            "HiSparse sizing pool_mode=%s requests=%d target=%d live_tokens=%d HBM=%d/%d "
+            "HiSparse sizing pool_mode=%s target_requests=%d max_running_requests=%d "
+            "target=%d min_context=%d live_tokens=%d HBM=%d/%d "
             "address spans full=%d swa=%d c4=%d blocks(full,swa,c4)=%s "
             "index_staging_bytes=%d index_host_bytes=%d",
             "shared" if self.shared else "auto",
             low,
+            config.max_running_requests,
             self.context,
+            self.min_context or self.context,
             config.max_total_num_tokens,
             cost,
             budget,
