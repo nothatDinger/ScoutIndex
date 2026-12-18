@@ -562,6 +562,86 @@ class SWAPrefillBudget(PrefillBudget):
                 self.total_offset += window_rest
 
 
+class DSV4HiSparsePrefillBudget(SWAPrefillBudget):
+    """Keep Full (including future decode) and physical prefill pages separate."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.c4_offset = self.allocator.pending_c4()
+
+    def _available_and_evictable(self):
+        blocks = self.allocator.shared_blocks
+        if blocks is not None:
+            return blocks.full_headroom()
+        return self.allocator.logical_attn_allocator.full_available_size()
+
+    def has_capacity(self):
+        # A previous decode may have borrowed the last idle window block.
+        # Let the joint check in _fits decide whether it can be returned.
+        if self.allocator.shared_blocks is not None:
+            return PrefillBudget.has_capacity(self)
+        return super().has_capacity()
+
+    def _claim(self, length):
+        return max(self.allocator.padded_buffer_size, self.allocator.prefill_c4(length))
+
+    def _fits(self, full, length, cached, max_new, chunk_limit):
+        self.unschedulable = False
+        # A continuation's remaining C4 allocation is already held by row.
+        c4 = self.c4_offset + (0 if cached else self._claim(length))
+        blocks = self.allocator.shared_blocks
+        if blocks is None:
+            pool = self.allocator.hisparse_attn_allocator
+            if self._claim(length) > pool.num_pages * pool.page_size:
+                self.unschedulable = True
+            return c4 <= pool.available_size()
+        # Even one chunk needs a window block. An impossible prompt should
+        # be rejected instead of sitting forever at the front of the queue.
+        if not cached and not blocks.fits_empty(
+            length, self.page_size, self._claim(length)
+        ):
+            self.unschedulable = True
+            return False
+        swa = self.swa_tokens(
+            self.ceil_paged_tokens(length), max_new, chunk_limit=chunk_limit
+        )
+        return blocks.ensure(
+            self.ceil_paged_tokens(int(self.total_offset) + full),
+            self.ceil_paged_tokens(self.swa_offset + swa + 1),
+            c4,
+        )
+
+    def check_prefill(self, **request):
+        length = request["extend_input_len"]
+        if not self._fits(
+            request["total_tokens"],
+            length,
+            request["input_tokens"] - length,
+            request["max_new_tokens"],
+            request["chunk_limit"],
+        ):
+            return False, None
+        return super().check_prefill(**request)
+
+    def can_allocate_prefill(self, **request):
+        return self._fits(
+            request["paged_input"],
+            request["extend_input_len"],
+            request.get("cached_tokens", 0),
+            request["max_new_tokens"],
+            request["chunk_limit"],
+        ) and super().can_allocate_prefill(**request)
+
+    def reserve(self, extend_input_len, max_new_tokens, **kwargs):
+        if not kwargs.get("is_chunked_continuation") and not kwargs.get(
+            "cached_tokens"
+        ):
+            self.c4_offset += self._claim(
+                extend_input_len + kwargs.get("unfinished_input_len", 0)
+            )
+        super().reserve(extend_input_len, max_new_tokens, **kwargs)
+
+
 class ChainPrefillBudget(PrefillBudget):
     """The prefill budget of every unified chain: one admission rule.
 

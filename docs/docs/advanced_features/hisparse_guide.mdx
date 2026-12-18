@@ -52,7 +52,7 @@ DeepSeek-V4-Flash supports index key offload in standalone and PD-disaggregated 
 
 The final prefill chunk releases the request's device pages after GPU scoring and the backup have consumed them. Other requests can continue their prefill with their device copies. During decode, pinned host memory holds the complete index keys and scales for every CSA layer. Budget 132 host bytes per compressed token per CSA layer for FP8 index keys, or 68 bytes for FP4. Allow additional device memory for the prompts currently in prefill. This path runs prefill eagerly because its device page allocations follow individual requests.
 
-With index offload, `host_to_device_ratio` sizes the GPU pool for C4 attention KV. For example, 32,768 full-token slots give each CSA layer 8,192 logical index slots on the host. A ratio of 2 gives the GPU 4,096 attention KV slots, while a ratio of 4 gives it 2,048. These counts exclude reserved pages. Automatic KV sizing includes up to two full logical index layers per pipeline stage for decode, plus their page-list metadata.
+In the default `ratio` mode with index offload, `host_to_device_ratio` sizes the GPU pool for C4 attention KV. For example, 32,768 full-token slots give each CSA layer 8,192 logical index slots on the host. A ratio of 2 gives the GPU 4,096 attention KV slots, while a ratio of 4 gives it 2,048. These counts exclude reserved pages. Automatic KV sizing includes up to two full logical index layers per pipeline stage for decode, plus their page-list metadata.
 
 To measure that capacity gain, run both servers with the same `--enable-hisparse`, `--hisparse-config`, and memory budget. Set `SGLANG_DISABLE_DSV4_C4_INDEX_OFFLOAD=1` before starting the GPU-resident baseline. It budgets the full logical index in device memory and scores decode queries on the GPU. Set the variable to `0` (the default) for the offloaded run. Check `c4_index_staging_bytes_per_page` in the startup log, then compare the final `full` and `c4` counts in `DSV4 pool sizes`.
 
@@ -187,6 +187,30 @@ Pass as a JSON string via `--hisparse-config`:
 
 Example: `--hisparse-config='{"top_k": 2048, "device_buffer_size": 6144, "host_to_device_ratio": 10, "swap_in_block_size": 960}'`
 
+### Size DeepSeek V4 pools by concurrency
+
+For paged DeepSeek V4 with C4 attention, set `pool_mode` in `--hisparse-config`. The default `ratio` uses `host_to_device_ratio`. Choose `auto` to size Full, sliding window (SWA), and C4 pools separately. The planner selects the largest concurrency that fits the memory budget, `--max-running-requests`, and `--max-total-tokens`.
+
+For example, on a Linux NVIDIA CUDA server running DeepSeek-V4-Flash with FlashMLA and TP4, use the following JSON for 24,576 prompt tokens and 8,192 output tokens. Enable HiSparse with `--enable-hisparse --disable-radix-cache`, use 256-token pages, and disable speculative decoding. For PD disaggregation, apply the configuration to the decode instance and keep the prefill instance on its usual KV layout.
+
+```json
+{
+  "pool_mode": "auto",
+  "target_context_len": 32768,
+  "target_prompt_len": 24576,
+  "top_k": 512,
+  "device_buffer_size": 8192
+}
+```
+
+- `target_context_len` includes input and output. It defaults to the configured context length. `target_prompt_len` defaults to this target. These values guide sizing and leave the model's context limit unchanged.
+- `device_buffer_size` counts compressed C4 tokens per request. Use a multiple of 64 that covers the model's index top-k.
+- On a combined server, set `prefill_requests` to the number of simultaneous prompts to budget for (default 1). PD decode budgets no temporary prefill copies. Both servers budget the decode index buffers when you enable index offload.
+
+With PP=1, you can use `shared` to let Full (C128), SWA, and C4 borrow completely free GPU memory blocks within each rank. Use Mooncake for shared PD decode. Both `auto` and `shared` ignore `host_to_device_ratio` for pool sizing.
+
+Check `requests` and `live_tokens` in the `HiSparse sizing` startup log. Shared pools can have sparse page IDs, so the Full address span can exceed the live token capacity. With index offload, each rank allocates its pinned host index and GPU staging buffers across that span. Compare `index_host_bytes` and `index_staging_bytes` against `auto` before choosing `shared`.
+
 ### Shared-index prefetch (automatic)
 
 When a model reuses one anchor layer's top-k selection across a run of subsequent "skip" layers (DSA `index_topk_freq` / `index_topk_pattern`; native in GLM-5.2 as IndexShare), the working set of every skip layer is known the moment the anchor's index is computed. HiSparse exploits this automatically: the anchor's swap-in kernel records its miss plan (which host slots go to which device-buffer slots), and each skip layer replays that plan with a copy-only kernel issued ahead on a side stream, so the skip layers' host→device IO overlaps the intervening layers' compute instead of sitting on the decode critical path. The replay kernel uses a small fixed grid to keep its SM footprint low while overlapped.
@@ -195,7 +219,7 @@ The prefetch is enabled automatically for eligible models (no pipeline paralleli
 
 ## Deployment
 
-HiSparse currently requires **PD disaggregation mode** and is enabled only on the **decode instance**.
+For **PD disaggregation**, enable HiSparse on the **decode instance**.
 
 ### Prefill Instance
 

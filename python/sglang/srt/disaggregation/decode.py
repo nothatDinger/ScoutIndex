@@ -626,12 +626,21 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             and hasattr(self.token_to_kv_pool_allocator, "alloc_extend_swa_tail")
         )
 
+    def _uses_shared_hisparse(self) -> bool:
+        allocator = self.token_to_kv_pool_allocator
+        return (
+            isinstance(allocator, DeepSeekV4HiSparseTokenToKVPoolAllocator)
+            and allocator.shared_blocks is not None
+        )
+
     def _budgets_count_from_zero(self) -> bool:
         """Whether the preallocation budgets count from zero: over a shared memory each
         is minus what it holds back, priced beside the request (`prealloc_fits`)."""
         from sglang.srt.mem_cache.capacity import shares_memory
 
-        return shares_memory(self.token_to_kv_pool_allocator)
+        return self._uses_shared_hisparse() or shares_memory(
+            self.token_to_kv_pool_allocator
+        )
 
     def _uses_swa_reservation(self) -> bool:
         """Whether the scheduler's window budget prices preallocations: with
@@ -806,6 +815,21 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         )
         return KVDemand(full_tokens, windows, state_slots, request_rows)
 
+    def _window_footprint(self, tail: int, output: int) -> int:
+        # Paged DSV4 evicts old SWA pages during decode. Pricing the entire
+        # output against this window can strand even an empty decode node.
+        allocator = self.token_to_kv_pool_allocator
+        if isinstance(allocator, DeepSeekV4HiSparseTokenToKVPoolAllocator):
+            from sglang.srt.model_executor.pool_configurator import (
+                decode_swa_slots_per_request,
+            )
+
+            peak = decode_swa_slots_per_request(
+                allocator.page_size, allocator.get_kvcache().sliding_window
+            )
+            return min(tail + output, peak)
+        return tail + output
+
     def _window_retractable_lens(self, req: Req) -> Dict[str, int]:
         """What retracting ``req`` frees in each window sub-pool, by name."""
         if not self._uses_swa_tail_prealloc():
@@ -814,7 +838,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 self.token_to_kv_pool_allocator.window_pool_names(), held
             )
         return {
-            name: tail + len(req.output_ids)
+            name: self._window_footprint(tail, len(req.output_ids))
             for name, tail in self._window_tails(len(req.origin_input_ids)).items()
         }
 
@@ -881,6 +905,17 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if self.scheduler.enable_hisparse and isinstance(
             self.token_to_kv_pool, DeepSeekV4TokenToKVPool
         ):
+            if self._uses_shared_hisparse():
+                if self.transfer_backend not in (
+                    TransferBackend.MOONCAKE,
+                    TransferBackend.FAKE,
+                ):
+                    raise ValueError("Shared DSV4 HiSparse PD decode requires Mooncake")
+                storage_tensor = self.token_to_kv_pool_allocator.shared_blocks.storage
+                kv_args.shared_kv_region = (
+                    storage_tensor.data_ptr(),
+                    storage_tensor.nbytes,
+                )
             pool_ptrs, pool_lens, pool_item_lens = (
                 self.token_to_kv_pool.get_contiguous_buf_infos()
             )
@@ -1756,7 +1791,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         # waiting_queue reqs already have device buffers (allocated in admit_request_direct),
         # only transfer_queue reqs are pending device buffer allocation.
         hisparse_req_budget = float("inf")
-        if self.scheduler.enable_hisparse:
+        # A shared pool admits all three demands together in prealloc_fits.
+        # A snapshot of free C4 pages would block borrowing an idle block.
+        if self.scheduler.enable_hisparse and not self._uses_shared_hisparse():
             coordinator = self.scheduler.hisparse_coordinator
             per_req_device_tokens = (
                 coordinator.padded_buffer_size + coordinator.spec_swap.scratch_capacity
@@ -1908,8 +1945,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 window_admission_tokens = {
                     name: max(
                         required,
-                        window_lens[name]
-                        + max_new_tokens
+                        self._window_footprint(window_lens[name], max_new_tokens)
                         - (retractable_window_tokens or {}).get(name, 0),
                     )
                     for name, required in window_required.items()
@@ -2905,8 +2941,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     tails = self._window_tails(len(x.origin_input_ids))
                     for name, tail in tails.items():
                         max_window_req_tokens[name] = max(
-                            max_window_req_tokens.get(name, tail + max_new),
-                            tail + max_new,
+                            max_window_req_tokens.get(name, 0),
+                            self._window_footprint(tail, max_new),
                         )
                 if stats is not None:
                     stats.max_window_req_tokens = max_window_req_tokens
@@ -2930,7 +2966,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 if is_swa_req_ring(allocator)
                 else self.tree_cache.window_evictable_size(name)
             )
-            if count_from_zero:
+            if self._uses_shared_hisparse():
+                total, available = allocator.window_capacity_and_available(name)
+                held, reach = total - available, 0
+            elif count_from_zero:
                 held, reach = allocator.held_units(name), 0
             else:
                 total, available = allocator.window_capacity_and_available(name)
@@ -3181,6 +3220,15 @@ def alloc_for_decode_prealloc_hisparse(
             last_loc=last_loc,
             extend_num_tokens=fill_len,
         )
+    if (
+        kv_loc is not None
+        and isinstance(allocator, DeepSeekV4HiSparseTokenToKVPoolAllocator)
+        and allocator.shared_blocks is not None
+    ):
+        # Full/SWA pages are held from here until transfer completion or
+        # safe release. C4 lands on the host, so hold its future device
+        # buffer separately until admit_request_direct or request retirement.
+        allocator.prefill_claims[req.kv.req_pool_idx] = allocator.padded_buffer_size
     return kv_loc
 
 

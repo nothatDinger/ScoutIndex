@@ -1,0 +1,228 @@
+"""Fixed-address HBM blocks for paged DSV4 HiSparse.
+
+Each stripe holds two SWA layers, one C4 layer or one C128 layer. A block
+owns the same column in both halves of *every* stripe. Thus one free-list
+transaction moves whole cross-layer pages without moving live bytes, changing
+the layer pointers, or teaching attention kernels a new page table.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from math import lcm
+
+import torch
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class SharedLayout:
+    # Order throughout is Full (C128), SWA, C4.
+    counts: tuple[int, int, int]
+    layers: tuple[int, int, int]
+    page_bytes: tuple[int, int, int]
+
+    @property
+    def unit(self):
+        return lcm(*self.page_bytes)
+
+    @property
+    def stripes(self):
+        full, swa, c4 = self.layers
+        return max(full, (swa + 1) // 2, c4)
+
+    @property
+    def half(self):
+        # One private header for the three padding sinks, one guard for
+        # the extra global page exposed by DeepSeekV4SingleKVPool.
+        return (sum(self.counts) + 2) * self.unit
+
+    @property
+    def nbytes(self):
+        return self.stripes * 2 * self.half
+
+    @property
+    def pages_per_block(self):
+        full, swa, c4 = self.page_bytes
+        return 2 * self.unit // full, self.unit // swa, 2 * self.unit // c4
+
+    def first(self, role):
+        # Place the padding sinks in disjoint bytes before the first data
+        # column. Indices between a sink and the data are never handed out.
+        return (1, 2, 2)[role]
+
+    def spans(self, role, block):
+        pages = self.unit // self.page_bytes[role]
+        start = self.first(role) + block * pages
+        yield range(start, start + pages)
+        if role != 1:
+            start += self.half // self.page_bytes[role]
+            yield range(start, start + pages)
+
+    def virtual_pages(self, role):
+        return max(s.stop for s in self.spans(role, sum(self.counts) - 1)) - 1
+
+    @classmethod
+    def plan(cls, layers, page_bytes, demand_pages):
+        layout = cls((0, 0, 0), layers, page_bytes)
+        if page_bytes != (1728, 149760, 37440) or min(layers) < 1:
+            raise ValueError(
+                "Shared HiSparse requires paged V4 FlashMLA with C4 and C128 layers"
+            )
+        counts = tuple(
+            (need + per - 1) // per
+            for need, per in zip(demand_pages, layout.pages_per_block)
+        )
+        return cls(counts, layers, page_bytes)
+
+
+class SharedKVBlocks:
+    def __init__(self, layout: SharedLayout, device, live_limit=None):
+        self.layout = layout
+        self.live_limit = (
+            live_limit
+            if live_limit is not None
+            else sum(layout.counts) * layout.pages_per_block[0] * 256
+        )
+        self.storage = torch.zeros(layout.nbytes, dtype=torch.uint8, device=device)
+        self.transfers = 0
+
+    def views(self, role, layers, rows, row_bytes):
+        layout = self.layout
+        if (layers, row_bytes) != (layout.layers[role], layout.page_bytes[role]):
+            raise ValueError("Shared HiSparse layer count or KV page layout changed")
+        stride = layout.half if role == 1 else 2 * layout.half
+        offset = layout.unit - layout.first(role) * row_bytes
+        if offset < 0 or offset + rows * row_bytes > stride:
+            raise ValueError("Shared HiSparse KV view exceeds its stripe")
+        return [
+            self.storage.narrow(0, i * stride + offset, rows * row_bytes).view(
+                rows, row_bytes
+            )
+            for i in range(layers)
+        ]
+
+    def bind(self, logical, c4):
+        self.pools = (logical.full_attn_allocator, logical.swa_attn_allocator, c4)
+        self.reset()
+
+    def capacity(self, role):
+        return (
+            self.owners.count(role)
+            * self.layout.pages_per_block[role]
+            * self.pools[role].page_size
+        )
+
+    def full_headroom(self):
+        used = self.capacity(0) - self.pools[0].available_size()
+        return self.live_limit - used
+
+    def fits_empty(self, full, swa, c4):
+        sizes = [
+            p.page_size * count
+            for p, count in zip(self.pools, self.layout.pages_per_block)
+        ]
+        return full <= self.live_limit and sum(
+            (need + size - 1) // size for need, size in zip((full, swa, c4), sizes)
+        ) <= len(self.owners)
+
+    def _ids(self, role, block):
+        for span in self.layout.spans(role, block):
+            yield from span
+
+    def reset(self):
+        self.owners = [
+            role for role, count in enumerate(self.layout.counts) for _ in range(count)
+        ]
+        for role, pool in enumerate(self.pools):
+            ids = [
+                page
+                for block, owner in enumerate(self.owners)
+                if owner == role
+                for page in self._ids(role, block)
+            ]
+            if max(ids) > pool.num_pages:
+                raise ValueError("Shared HiSparse page ID exceeds allocator span")
+            pool.free_pages = torch.tensor(ids, dtype=torch.int64, device=pool.device)
+
+    def ensure(self, full=0, swa=0, c4=0):
+        """Ensure simultaneous free slots. No device reads on the common path.
+
+        Only move fully free blocks. Grouped frees stay unavailable and staged
+        pages go through the normal reuse guard. The slow path runs between
+        forwards, never inside a captured graph.
+        """
+        demand = (full, swa, c4)
+        free = [pool.available_size() for pool in self.pools]
+        if full > self.full_headroom():
+            return False
+        if all(need <= avail for need, avail in zip(demand, free)):
+            return True
+        per = self.layout.pages_per_block
+        deficits = []
+        surplus = []
+        for i, pool in enumerate(self.pools):
+            size = per[i] * pool.page_size
+            spare = (free[i] - demand[i]) // size
+            deficits.extend([i] * max(0, -spare))
+            surplus.append(max(spare, 0))
+        if sum(surplus) < len(deficits):
+            return False
+
+        if self.storage.is_cuda and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("Cannot transfer HiSparse blocks during graph capture")
+        free_ids = []
+        for pool in self.pools:
+            pool.merge_and_sort_free()
+            ids = set(pool.free_pages.tolist())
+            if len(ids) != pool.free_pages.numel():
+                raise RuntimeError("Duplicate free pages in shared HiSparse arena")
+            free_ids.append(ids)
+
+        updates = []
+        for block in reversed(range(len(self.owners))):
+            donor = self.owners[block]
+            if not surplus[donor] or not free_ids[donor].issuperset(
+                self._ids(donor, block)
+            ):
+                continue
+            updates.append((block, donor, deficits.pop()))
+            surplus[donor] -= 1
+            if not deficits:
+                break
+        if deficits:
+            return False
+
+        # A new owner may write from another stream. Fence only on a real
+        # ownership change, never on a failed probe or an ordinary token.
+        if self.storage.is_cuda:
+            torch.cuda.synchronize(self.storage.device)
+        owners = self.owners.copy()
+        for block, old, new in updates:
+            free_ids[old].difference_update(self._ids(old, block))
+            free_ids[new].update(self._ids(new, block))
+            owners[block] = new
+        # Build all lists before publication. Packing by block leaves complete
+        # idle blocks available to the next borrower.
+        replacements = [
+            torch.tensor(
+                [
+                    p
+                    for b, owner in enumerate(owners)
+                    if owner == role
+                    for p in self._ids(role, b)
+                    if p in free_ids[role]
+                ],
+                device=pool.device,
+                dtype=torch.int64,
+            )
+            for role, pool in enumerate(self.pools)
+        ]
+        for pool, pages in zip(self.pools, replacements):
+            pool.free_pages = pages
+        self.owners = owners
+        self.transfers += len(updates)
+        logger.debug("HiSparse transferred blocks (block, old, new): %s", updates)
+        return True
