@@ -481,6 +481,46 @@ class TestDeepSeekV4HiSparseAllocator(CustomTestCase):
         transport.deregister([state])
         engine.batch_deregister.assert_called_once_with([backing.data_ptr()])
 
+    def test_shared_sort_keeps_two_half_blocks_borrowable_above_half_occupancy(self):
+        """Merged frees must pack Half 0 and Half 1 per block so >50% donor
+        occupancy still leaves complete trailing blocks available to borrow."""
+        allocator = self._shared_allocator(counts=(3, 1, 1))
+        arena = allocator.shared_blocks
+        pool = allocator.get_kvcache()
+        main, swa, c4 = arena.pools
+        live_swa = swa.alloc(256)
+        self.assertIsNotNone(live_swa)
+
+        # Exhaust and free all 3 Full blocks so staged pages go through
+        # merge_and_sort_free(), then re-allocate 2 full blocks (66.7% > 50%).
+        block_tokens = arena.layout.pages_per_block[0] * main.page_size
+        all_full = main.alloc(3 * block_tokens)
+        main.free(all_full)
+        live_full = main.alloc(2 * block_tokens)
+        self.assertIsNotNone(live_full)
+        pool.c128_kv_pool.kv_buffer[0].index_fill_(0, live_full[::256] // 256, 77)
+
+        # SWA is pinned, so C4 must borrow Full's 3rd block.
+        self.assertTrue(arena.ensure(c4=arena.capacity(2) + 64))
+        self.assertEqual(arena.transfers, 1)
+        self.assertEqual(arena.capacity(0), 2 * block_tokens)
+        borrowed_c4 = c4.alloc(arena.capacity(2))
+        pool.c4_kv_pool.kv_buffer[0].index_fill_(0, borrowed_c4[::64] // 64, 19)
+        self.assertTrue(
+            torch.all(pool.c128_kv_pool.kv_buffer[0][live_full[::256] // 256] == 77)
+        )
+
+        # Return C4 pages out of order and retain 17 pages (1088 slots, one hot
+        # buffer); Full must reclaim the other whole C4 block.
+        chunks = borrowed_c4.reshape(-1, 64)
+        c4.free(chunks[17:].flatten())
+        c4.free(chunks[:17].flatten())
+        kept_hot = c4.alloc(17 * 64)
+        self.assertIsNotNone(kept_hot)
+        self.assertTrue(arena.ensure(full=main.available_size() + 256))
+        self.assertEqual(arena.transfers, 2)
+        self.assertEqual(arena.capacity(0), 3 * block_tokens)
+
     def test_free_returns_c4_slots(self):
         """Freeing a request's logical row must return the C4 HiSparse slots its
         compressed tokens were mapped to."""
