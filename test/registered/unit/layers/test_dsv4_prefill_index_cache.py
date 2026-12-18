@@ -513,15 +513,11 @@ def test_penultimate_prefetch_and_first_layer_misses(device, depth):
                 load_host.reset_mock()
                 copy_device.reset_mock()
                 cache.release(pool, i)
-                if depth > 2 and i == depth - 2:
+                copy_device.assert_not_called()
+                if depth > 2 and i == cache.tail_layer:
                     source_layer, dst = load_host.call_args.args
-                    assert source_layer == 0 and dst is slot
+                    assert source_layer == 0 and dst is cache.slots[0]
                     assert load_host.call_args.kwargs["enabled"] is cache.track_step
-                elif depth > 2 and depth % 2 and i == depth - 1:
-                    src, dst, *_ = copy_device.call_args.args
-                    assert src is cache.slots[1][0] and dst is cache.slots[0][0]
-                else:
-                    copy_device.assert_not_called()
                 cache.finish_layer(i)
         missing = cache.missing_pages[: cache.missing_count.item()].tolist()
         return sorted(missing), torch.stack(observations).cpu().tolist()
@@ -545,12 +541,12 @@ def test_penultimate_prefetch_and_first_layer_misses(device, depth):
     assert missing == [2, 7] and seen[0] == [91, 20]
 
     if depth > 2:
-        # A partial forward that misses the penultimate release cannot publish a hit.
+        # A partial forward that misses the tail release cannot publish a hit.
         cache.prepare_forward(owners)
         cache.start_step(pool, table, lengths, lengths_in_full_tokens=True)
         for i in range(depth):
             cache.acquire(i)
-            if i != depth - 2:
+            if i != cache.tail_layer:
                 cache.release(pool, i)
             cache.finish_layer(i)
         assert step(owners)[0] == [2, 7]
@@ -636,3 +632,113 @@ def test_decode_stages_only_live_pages_and_reuses_two_slots(
         staging.release(pool, layer)
         staging.finish_layer(layer)
     assert staging.count.item() == 1
+
+
+def test_prefill_async_double_buffered_prefix_restore_and_selective_decode_invalidation(
+    device,
+):
+    from sglang.srt.layers.attention.dsv4.prefill_index_cache import (
+        PREFILL_PREFETCH_WINDOW,
+    )
+    from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4LayerItem
+
+    layers = [IndexFixture(device) for _ in range(4)]
+    prefix_slots = torch.arange(64) + layers[0].physical[0][0] * layers[0].page
+    for idx, f in enumerate(layers):
+        f.write(f.host, prefix_slots, prefix_slots + idx * 11)
+
+    staging = DecodeIndexCache([f.mapped for f in layers], layers[0].page)
+    # Mark page 7 (physical[0][0]), page 2 (physical[0][1]), and unrelated page 9 warm.
+    staging.warm_pages[[2, 7, 9]] = 1
+
+    c4_pool = SimpleNamespace(
+        uses_aiter_fp4_layout=False,
+        decode_index=staging,
+        get_index_k_with_scale_buffer=lambda local_id: layers[local_id].mapped[0],
+    )
+    global_ids = [1, 3, 5, 7]
+    layer_mapping = {
+        gid: DeepSeekV4LayerItem(4, idx) for idx, gid in enumerate(global_ids)
+    }
+    pool = SimpleNamespace(
+        offload_c4_indexer=True,
+        c4_indexer_kv_pool=c4_pool,
+        sources_by_ratio={4: global_ids},
+        layer_mapping=layer_mapping,
+        layer_transfer_counter=SimpleNamespace(consumer_index=-1),
+    )
+
+    req = SimpleNamespace(kv=ReqKvInfo())
+    owners = request_index_caches([req], [False])
+    # Request starts with a 256-token matched prefix (page 7) and extends by 12 tokens (into page 2).
+    end, extend = 268, 12
+    pos = torch.arange(end - extend, end, device=device)
+    out_loc = torch.where(pos % 4 == 3, layers[0].req_to_token[0, pos] // 4, 0)
+    backend = C4IndexerBackendMixin()
+    backend.req_to_token = layers[0].req_to_token
+    backend.token_to_kv_pool = pool
+    metadata = SimpleNamespace(
+        compressed_page_size=layers[0].page,
+        page_table=layers[0].req_to_token[:1, ::256],
+    )
+    backend._prepare_prefill_index_cache(
+        SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            hisparse_prefill_caches=owners,
+            extend_is_final_cpu=[False],
+        ),
+        metadata,
+        physical_out_loc=out_loc,
+        seq_lens=[end],
+        extend_lens=[extend],
+        req_pool_indices=torch.tensor([0], device=device),
+        causal_seq_lens=pos + 1,
+    )
+    batch = metadata.prefill_index
+    # Exactly 2 layers prefetched upfront; remaining 2 layers stay queued.
+    assert len(batch._prefetched_buffers) == PREFILL_PREFETCH_WINDOW
+    assert [gid for (_, gid) in batch._prefetched_buffers] == global_ids[:2]
+    assert len(batch._prefetch_queue) == 2
+
+    for idx, (gid, f) in enumerate(zip(global_ids, layers)):
+        key = (id(pool), gid)
+        buffers = batch.begin_layer(key, f.mapped)
+        # Rolling window keeps up to 2 future layers staged as each layer begins.
+        expected_prefetched = min(PREFILL_PREFETCH_WINDOW, len(global_ids) - idx - 1)
+        assert len(batch._prefetched_buffers) == expected_prefetched
+        restored_slots = torch.arange(64, device=device) + batch.starts[0] * f.page
+        for actual, want in zip(
+            f.rows(buffers, restored_slots), f.rows(f.host, prefix_slots)
+        ):
+            torch.testing.assert_close(actual, want)
+        new = batch.out_loc > 0
+        f.write(buffers, batch.out_loc[new], batch.host_out_loc[new] + idx)
+        batch.publish(key, f.mapped, fp4=False, preshuffle=False)
+        batch.take_for_scoring(key)
+        batch.finish_layer(key)
+
+    # Publishing new keys on page 2 invalidates page 2 in decode_index, while
+    # leaving unrelated warm decode pages (7 and 9) intact!
+    assert staging.warm_pages[2].item() == 0
+    assert staging.warm_pages[7].item() == 1
+    assert staging.warm_pages[9].item() == 1
+
+    # Continuing chunk 2 already owns matching HBM buffers, so prime_layers is a no-op.
+    owners2 = request_index_caches([req], [True])
+    pos2 = torch.arange(end, end + 8, device=device)
+    out_loc2 = torch.where(pos2 % 4 == 3, layers[0].req_to_token[0, pos2] // 4, 0)
+    backend._prepare_prefill_index_cache(
+        SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            hisparse_prefill_caches=owners2,
+            extend_is_final_cpu=[True],
+        ),
+        metadata,
+        physical_out_loc=out_loc2,
+        seq_lens=[end + 8],
+        extend_lens=[8],
+        req_pool_indices=torch.tensor([0], device=device),
+        causal_seq_lens=pos2 + 1,
+    )
+    assert len(metadata.prefill_index._prefetched_buffers) == 0
+    assert len(metadata.prefill_index._prefetch_queue) == 0

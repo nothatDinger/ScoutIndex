@@ -5219,14 +5219,26 @@ class DeepseekV4ForCausalLM(
         input_ids, input_embeds = self.prepare_language_model_inputs(
             input_ids, forward_batch, input_embeds
         )
-        with get_attn_tp_context().maybe_input_scattered(forward_batch):
-            hidden_states = self.model.forward(
-                input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors
-            )
-        if not self.pp_group.is_last_rank:
-            return hidden_states
+        attn_backend = get_attn_backend()
+        decode_index = (
+            attn_backend._get_decode_index_cache(forward_batch.forward_mode)
+            if hasattr(attn_backend, "_get_decode_index_cache")
+            else None
+        )
+        if decode_index is not None:
+            decode_index.begin_model_forward()
+        try:
+            with get_attn_tp_context().maybe_input_scattered(forward_batch):
+                hidden_states = self.model.forward(
+                    input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors
+                )
+            if not self.pp_group.is_last_rank:
+                return hidden_states
 
-        return self._postprocess_output(hidden_states, input_ids, forward_batch)
+            return self._postprocess_output(hidden_states, input_ids, forward_batch)
+        finally:
+            if decode_index is not None:
+                decode_index.finish_model_forward()
 
     def _get_dspark_prefill_tail(self, forward_batch):
         if (

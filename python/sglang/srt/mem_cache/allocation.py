@@ -102,7 +102,12 @@ def write_cache_indices(
             req_to_token_pool.req_to_token.shape[1],
         )
         if isinstance(req_to_token_pool, RequestTokenMapping):
-            req_to_token_pool.invalidate_page_mapping()
+            req_to_token_pool.invalidate_page_mapping(
+                keep_mirror=True, rows=req_pool_indices_cpu.tolist()
+            )
+            req_to_token_pool.sync_rows_to_page_mirror(
+                req_pool_indices_cpu, seq_lens_cpu
+            )
     else:
         pt = 0
         for i in range(req_pool_indices_cpu.shape[0]):
@@ -745,16 +750,28 @@ def alloc_for_decode_default(batch: ScheduleBatch, token_per_req: int) -> torch.
     if not fused_write:
         if batch.model_config.is_encoder_decoder:
             locs = batch.encoder_lens + seq_lens_gpu
+            locs_cpu = None
         else:
             locs = seq_lens_gpu.clone()
+            locs_cpu = batch.seq_lens_cpu
 
         table = batch.req_to_token_pool
-        write = (
-            table.append_decode_locations
-            if getattr(type(table), "write", None) is RequestTokenMapping.write
-            else table.write
+        if getattr(type(table), "write", None) is RequestTokenMapping.write:
+            table.append_decode_locations(
+                (batch.req_pool_indices, locs),
+                out_cache_loc.to(torch.int32),
+                rows_cpu=batch.req_pool_indices_cpu,
+                locs_cpu=locs_cpu,
+            )
+        else:
+            table.write((batch.req_pool_indices, locs), out_cache_loc.to(torch.int32))
+    elif (
+        isinstance(batch.req_to_token_pool, RequestTokenMapping)
+        and batch.req_to_token_pool._index_page_mirror is not None
+    ):
+        batch.req_to_token_pool._index_page_mirror.sync_decode_append(
+            out_cache_loc, batch.req_pool_indices_cpu, batch.seq_lens_cpu
         )
-        write((batch.req_pool_indices, locs), out_cache_loc.to(torch.int32))
 
     # DSV4-NPU hook: no-op on non-DSV4 paths.
     if _is_npu:

@@ -2212,38 +2212,18 @@ class ModelRunner:
             )
 
             if self.hisparse_coordinator is not None:
-                index_pool = getattr(self.token_to_kv_pool, "c4_indexer_kv_pool", None)
-                if index_pool is not None and index_pool.decode_index is not None:
-                    # A layerwise external restore may replace bytes independently
-                    # of request ownership. Read its pages after the transfer fence.
-                    owners = (
-                        forward_batch.c4_index_decode_owners
-                        if forward_batch.forward_mode.is_decode()
-                        and self.token_to_kv_pool.layer_transfer_counter is None
-                        else None
-                    )
-                    cache = index_pool.decode_index
-                    if (
-                        cache.needs_eager_transfers
-                        and owners
-                        and forward_batch.tbo_split_seq_index is None
-                    ):
-                        cache.prepare_forward(
-                            owners,
-                            rows=forward_batch.req_pool_indices_cpu,
-                            full_lengths=forward_batch.seq_lens_cpu,
-                            mapping_revision=getattr(
-                                self.req_to_token_pool, "page_mapping_revision", None
-                            ),
-                        )
-                    else:
-                        cache.prepare_forward(owners)
-
                 if forward_batch.forward_mode.is_decode():
                     forward_batch.hisparse_coordinator = self.hisparse_coordinator
                     self.hisparse_coordinator.wait_for_pending_backup()
                     self.hisparse_coordinator.num_real_reqs.fill_(
                         forward_batch.batch_size
+                    )
+                index_pool = getattr(self.token_to_kv_pool, "c4_indexer_kv_pool", None)
+                if index_pool is not None and index_pool.decode_index is not None:
+                    index_pool.decode_index.prepare_batch(
+                        forward_batch,
+                        pool=self.token_to_kv_pool,
+                        req_to_token_pool=self.req_to_token_pool,
                     )
 
             if self.uocr_greedy_graph is not None:
