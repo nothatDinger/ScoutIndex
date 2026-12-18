@@ -516,6 +516,101 @@ class TestDeepSeekV4HiSparseAllocator(CustomTestCase):
         transport.deregister([state])
         engine.batch_deregister.assert_called_once_with([backing.data_ptr()])
 
+    def test_shared_sort_keeps_two_half_blocks_borrowable_above_half_occupancy(self):
+        """Merged frees must pack Half 0 and Half 1 per block so >50% donor
+        occupancy still leaves complete trailing blocks available to borrow."""
+        allocator = self._shared_allocator(counts=(3, 1, 1))
+        arena = allocator.shared_blocks
+        pool = allocator.get_kvcache()
+        main, swa, c4 = arena.pools
+        live_swa = swa.alloc(256)
+        self.assertIsNotNone(live_swa)
+
+        # Exhaust and free all 3 Full blocks so staged pages go through
+        # merge_and_sort_free(), then re-allocate 2 full blocks (66.7% > 50%).
+        block_tokens = arena.layout.pages_per_block[0] * main.page_size
+        all_full = main.alloc(3 * block_tokens)
+        main.free(all_full)
+        live_full = main.alloc(2 * block_tokens)
+        self.assertIsNotNone(live_full)
+        pool.c128_kv_pool.kv_buffer[0].index_fill_(0, live_full[::256] // 256, 77)
+
+        # SWA is pinned, so C4 must borrow Full's 3rd block.
+        self.assertTrue(arena.ensure(c4=arena.capacity(2) + 64))
+        self.assertEqual(arena.transfers, 1)
+        self.assertEqual(arena.capacity(0), 2 * block_tokens)
+        borrowed_c4 = c4.alloc(arena.capacity(2))
+        pool.c4_kv_pool.kv_buffer[0].index_fill_(0, borrowed_c4[::64] // 64, 19)
+        self.assertTrue(
+            torch.all(pool.c128_kv_pool.kv_buffer[0][live_full[::256] // 256] == 77)
+        )
+
+        # Return C4 pages out of order and retain 17 pages (1088 slots, one hot
+        # buffer); Full must reclaim the other whole C4 block.
+        chunks = borrowed_c4.reshape(-1, 64)
+        c4.free(chunks[17:].flatten())
+        c4.free(chunks[:17].flatten())
+        kept_hot = c4.alloc(17 * 64)
+        self.assertIsNotNone(kept_hot)
+        self.assertTrue(arena.ensure(full=main.available_size() + 256))
+        self.assertEqual(arena.transfers, 2)
+        self.assertEqual(arena.capacity(0), 3 * block_tokens)
+
+    def test_shared_long_to_short_reuses_partial_block_before_new_loan(self):
+        arena = self._shared_allocator(counts=(1, 1, 2)).shared_blocks
+        main, swa, c4 = arena.pools
+        swa.alloc(256)
+        # Full borrows block 3 and then block 2. When the second loan
+        # arrives, block 3 still has eight pages that should be used first.
+        long_rows = []
+        for _ in range(9):
+            self.assertTrue(arena.ensure(full=129 * 256))
+            long_rows.append(main.alloc(129 * 256))
+        for row in long_rows:
+            main.free(row)
+
+        # The 399 pages still ready for reuse can serve all 44 short
+        # requests in a single block, leaving two whole blocks for C4.
+        short = main.alloc(44 * 9 * 256)
+        blocks = arena.layout.page_blocks(0, short[::256] // 256)
+        self.assertEqual(blocks.unique().numel(), 1)
+        self.assertTrue(arena.ensure(c4=2 * 1536))
+        self.assertEqual(c4.available_size(), 2 * 1536)
+
+    def test_shared_borrow_waits_for_staged_pages_and_preserves_page_order(self):
+        allocator = self._shared_allocator(counts=(2, 1, 1))
+        arena = allocator.shared_blocks
+        main, swa, c4 = arena.pools
+        self.assertEqual(
+            arena.layout.block_page_table_bytes,
+            sum(table.nbytes for table in arena._block_pages),
+        )
+        swa.alloc(256)
+        full = main.alloc(main.available_size())
+        block = arena.layout.pages_per_block[0] * main.page_size
+        guard = MagicMock()
+        main.set_reuse_guard_event(guard)
+        main.free(full[block:])
+        self.assertTrue(arena.ensure(c4=64))
+        guard.synchronize.assert_not_called()
+        self.assertTrue(arena.ensure(c4=c4.available_size() + 64))
+        guard.synchronize.assert_called_once_with()
+        self.assertEqual(main.available_size(), 0)
+        for role, pool in enumerate(arena.pools):
+            pages = pool.free_pages
+            torch.testing.assert_close(pages, arena.layout.sort_pages(role, pages))
+            self.assertEqual(pool.num_staged_pages, 0)
+
+    def test_shared_borrow_rejects_duplicate_releases(self):
+        arena = self._shared_allocator().shared_blocks
+        _, swa, c4 = arena.pools
+        page = swa.alloc(256)
+        swa.free(page)
+        swa.free(page)
+        with self.assertRaisesRegex(RuntimeError, "Duplicate free pages"):
+            arena.ensure(c4=c4.available_size() + 64)
+        self.assertEqual(arena.transfers, 0)
+
     def test_free_returns_c4_slots(self):
         """Freeing a request's logical row must return the C4 HiSparse slots its
         compressed tokens were mapped to."""

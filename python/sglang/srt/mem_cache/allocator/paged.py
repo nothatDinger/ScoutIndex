@@ -157,6 +157,7 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             and self.use_triton_kernels
             and not self.debug_mode
         )
+        self.page_sort_fn = None
 
         # Pre-warm the torch.unique used by free(): on ROCm the first call
         # JIT-compiles rocPRIM sort/unique kernels and costs ~200ms.
@@ -189,7 +190,11 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         if self._staged_guard_event is not None:
             self._staged_guard_event.synchronize()
             self._staged_guard_event = None
-        self.free_pages, _ = torch.sort(self.get_all_free_pages())
+        all_pages = self.get_all_free_pages()
+        if self.page_sort_fn is not None:
+            self.free_pages = self.page_sort_fn(all_pages)
+        else:
+            self.free_pages, _ = torch.sort(all_pages)
         self.staged_pages = []
         self.num_staged_pages = 0
 
