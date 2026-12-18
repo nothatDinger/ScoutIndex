@@ -491,6 +491,17 @@ def alloc_for_extend(
             batch=batch,
         )
 
+    if (
+        batch.hisparse_coordinator is not None
+        and batch.hisparse_coordinator.is_dsv4_hisparse
+    ):
+        for row, req, length in zip(
+            req_pool_indices, batch.reqs, batch.seq_lens_cpu.tolist()
+        ):
+            batch.token_to_kv_pool_allocator.record_prefill(
+                row, length, max(length, len(req.full_untruncated_fill_ids))
+            )
+
     # Write to req_to_token_pool
     if is_cp_sharded_padded():
         # Rollback owns physical rows; the request table and caller need cache ids.

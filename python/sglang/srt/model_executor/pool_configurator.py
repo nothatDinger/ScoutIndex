@@ -103,6 +103,10 @@ class MemoryPoolConfig:
     # None allows token KV to borrow unused state/window capacity.
     unified_full_cap_tokens: Optional[int] = None
 
+    # Number of physical blocks initially owned by Full, SWA and C4. In
+    # shared mode the *_max_total_num_tokens fields are address spans.
+    hisparse_blocks: tuple[int, int, int] | None = None
+
     def __post_init__(self):
         if self.max_total_num_tokens <= 0:
             msg = "Not enough memory. Please try to increase --mem-fraction-static."
@@ -272,9 +276,9 @@ def check_dsv4_unified_fp8_pd_supported(
 class MemoryPoolConfigurator:
     """Base class for memory pool configurators.
 
-    Subclasses compute pool sizes for their architecture via coeff+bias model.
-    Both entry points return MemoryPoolConfig (with max_running_requests=None,
-    to be filled by the consumer).
+    Both entry points return MemoryPoolConfig. Request-based sizing resolves
+    max_running_requests together with the pools. Other policies leave it
+    unset for the consumer.
     """
 
     def calculate_pool_sizes(
@@ -1168,14 +1172,8 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         return self._solve_pool_sizes(max_total_num_tokens, page_size)
 
 
-def compute_swa_request_cap(
-    *,
-    page_size: int,
-    window: int,
-    attn_dp_size: int,
-    max_running_requests: int | None = None,
-) -> int:
-    """Worst-case SWA slots the scheduler holds live at max_running_requests."""
+def decode_swa_slots_per_request(page_size: int, window: int) -> int:
+    """Peak retained SWA tail plus the next decode allocation."""
     draft_tokens = get_spec().speculative_num_draft_tokens or 1
     eviction_interval = max(1, envs.SGLANG_SWA_EVICTION_INTERVAL.get())
 
@@ -1186,8 +1184,19 @@ def compute_swa_request_cap(
         decode_alloc = page_size
     else:
         decode_alloc = get_spec_decode_reach(page_size)
-    per_request = trailing_tokens + decode_alloc
+    return trailing_tokens + decode_alloc
 
+
+def compute_swa_request_cap(
+    *,
+    page_size: int,
+    window: int,
+    attn_dp_size: int,
+    max_running_requests: int | None = None,
+    prefill_chunk_size: int | None = None,
+) -> int:
+    """Worst-case SWA slots the scheduler holds live at max_running_requests."""
+    per_request = decode_swa_slots_per_request(page_size, window)
     if max_running_requests is None:
         max_running_requests = get_schedule().max_running_requests
     num_reqs = max(1, max_running_requests // attn_dp_size)
@@ -1198,10 +1207,10 @@ def compute_swa_request_cap(
         )
     else:
         chunks_in_flight = 1 if get_schedule().disable_overlap_schedule else 2
+        if prefill_chunk_size is None:
+            prefill_chunk_size = get_schedule().chunked_prefill_size
         return (
-            per_request * num_reqs
-            + chunks_in_flight * get_schedule().chunked_prefill_size
-            + page_size
+            per_request * num_reqs + chunks_in_flight * prefill_chunk_size + page_size
         )
 
 
@@ -1311,6 +1320,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
     # replacing the (T+D)/T inflation.
     _draft_kv_priced_exactly = False
     _npu_dspark_draft_layers = 0
+    hisparse_policy = None
 
     def __init__(self, kvc: KVCacheConfigurator):
         self.kv_cache_dtype_str = kvc.kv_cache_dtype_str
@@ -1369,18 +1379,19 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             cfg.compress_ratios, cfg.hf_config.kv_source_layer_ids, stage
         )
         enable_hisparse = get_memory().enable_hisparse
+        self.host_indexer_bytes_per_token = 0
         if enable_hisparse and supports_dsv4_indexer_offload(cfg.hf_config, kvc.device):
             self.indexer_bytes_per_token = 0  # per-layer history lives on the host
             slots = min(NUM_INDEX_STAGING_SLOTS, self.num_layers(4))
             if slots:
-                index_bytes = get_dsv4_indexer_bytes_per_token(
+                self.host_indexer_bytes_per_token = get_dsv4_indexer_bytes_per_token(
                     self.indexer_head_dim,
                     get_exec().kernel.enable_deepseek_v4_fp4_indexer,
                 )
                 # Both the buffers and the page-list scratch use canonical C4
                 # capacity, independently of the HiSparse attention-KV shrink factor.
                 self.index_staging_bytes_per_page = (
-                    slots * (kvc.page_size // 4) * index_bytes
+                    slots * (kvc.page_size // 4) * self.host_indexer_bytes_per_token
                     + 3 * torch.int32.itemsize
                     + torch.uint8.itemsize
                 )
@@ -1413,11 +1424,19 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         if enable_hisparse:
             from sglang.srt.mem_cache.sparsity import parse_hisparse_config
 
-            self.c4_shrink_factor = parse_hisparse_config().host_to_device_ratio
+            sparse = parse_hisparse_config()
+            self.c4_shrink_factor = sparse.host_to_device_ratio
+            if sparse.sparse_extra_config.get("pool_mode", "ratio") != "ratio":
+                from sglang.srt.model_executor.dsv4_hisparse_sizing import (
+                    HiSparsePolicy,
+                )
+
+                self.hisparse_policy = HiSparsePolicy.parse(self, sparse, kvc)
+                self.c4_shrink_factor = 1
         else:
             self.c4_shrink_factor = 1
         assert self.c4_shrink_factor >= 1
-        if enable_hisparse:
+        if enable_hisparse and self.hisparse_policy is None:
             logger.info(
                 "HiSparse c4 host-to-device ratio = %s (attention KV), "
                 "c4_index_hbm_bytes_per_logical_slot=%d, c4_index_staging_bytes_per_page=%d",
@@ -1791,6 +1810,18 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             padding_bytes += (main_padding + index_padding) * num_layers
         return padding_bytes
 
+    def _get_index_staging_bytes(self, full_tokens: int) -> int:
+        if not self.index_staging_bytes_per_page:
+            return 0
+        # Canonical C4 page IDs index both slots and the page lists. The
+        # index pool pads by one uncompressed page (four C4 pages). Two
+        # counts and two transfer flags have fixed sizes.
+        return (
+            (full_tokens // self.page_size + 4) * self.index_staging_bytes_per_page
+            + 2 * torch.int32.itemsize
+            + 2 * torch.uint8.itemsize
+        )
+
     def _get_bytes_per_full_token(self) -> float:
         # Cap mode and ring mode both move the SWA pool and the c4 state that
         # follows it out of the coefficient and into fixed bytes.
@@ -2011,6 +2042,9 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             "page_size must be multiple of 128 for compressed attention"
         )
 
+        if self.hisparse_policy is not None:
+            return self.hisparse_policy.solve(self, available_bytes)
+
         max_running_requests_per_worker = self._resolve_max_running_requests_per_worker(
             available_bytes
         )
@@ -2033,15 +2067,8 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             + swa_ring_fixed_bytes
             + c4_state_fixed_bytes
         )
-        if self.index_staging_bytes_per_page:
-            # The index pool reserves one full (uncompressed) page of slots
-            # beyond its logical extent, i.e. four additional C4 pages.
-            # Two page counts and two transfer-validity flags are fixed.
-            fixed_bytes += (
-                4 * self.index_staging_bytes_per_page
-                + 2 * torch.int32.itemsize
-                + 2 * torch.uint8.itemsize
-            )
+        # The per-token coefficient already covers the unpadded staging pages.
+        fixed_bytes += self._get_index_staging_bytes(0)
         available_bytes_for_tokens = max(available_bytes - fixed_bytes, 0)
         full_token = int(available_bytes_for_tokens / self.bytes_per_full_token)
         full_token = full_token // page_size * page_size
@@ -2083,6 +2110,9 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
     ) -> MemoryPoolConfig:
         # Token count, not a byte budget: the fixed pools are not re-subtracted, so
         # the input must not exceed what calculate_pool_sizes derived for it.
+        if self.hisparse_policy is not None:
+            return self.hisparse_policy.constrain(self, max_total_num_tokens)
+
         assert page_size % 128 == 0, (
             "page_size must be multiple of 128 for compressed attention"
         )
