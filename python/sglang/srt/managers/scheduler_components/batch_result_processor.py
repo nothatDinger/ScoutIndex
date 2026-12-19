@@ -28,6 +28,7 @@ from sglang.srt.layers.logits_processor import (
 from sglang.srt.managers.auxiliary_output import CommittedTokens
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_MATCHED_TOKEN
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.mem_cache.allocation import retire_window
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -554,6 +555,22 @@ class SchedulerBatchResultProcessor:
                         )
                         checkpoint_reqs.append(req)
                         if get_memory().enable_hisparse:
+                            if (
+                                self.tree_cache.supports_swa()
+                                and not self.tree_cache.supports_prefix_sharing()
+                            ):
+                                # The prefill forward has already drained (copy_done
+                                # synchronized above) and HiSparse stages the request
+                                # off running_batch, so out-of-window prefill SWA pages
+                                # would otherwise stay pinned across subsequent prefills.
+                                kv_ops.append(
+                                    partial(
+                                        retire_window,
+                                        req,
+                                        req.extend_end,
+                                        self.tree_cache,
+                                    )
+                                )
                             kv_ops.append(
                                 partial(
                                     self.hisparse_coordinator.admit_request_into_staging,

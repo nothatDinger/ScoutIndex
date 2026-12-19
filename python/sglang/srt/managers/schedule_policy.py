@@ -1164,6 +1164,10 @@ class PrefillAdder:
                     for r in running_batch.reqs
                 ]
             )
+        self.memory_budget.account_running_requests(
+            running_batch.reqs if running_batch is not None else (),
+            self._get_running_request_total_token_offset,
+        )
 
         self.is_hybrid_swa = self.token_to_kv_pool_allocator.has_window_pool
         self.is_hybrid_ssm_cache = self.tree_cache.supports_mamba()
@@ -1884,7 +1888,11 @@ class PrefillAdder:
 
     @capacity_decision
     def add_one_req_ignore_eos(
-        self, req: Req, truncation_align_size: Optional[int] = None
+        self,
+        req: Req,
+        truncation_align_size: Optional[int] = None,
+        *,
+        has_chunked_req: bool = False,
     ):
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
         if is_cp_sharded_padded():
@@ -2031,7 +2039,7 @@ class PrefillAdder:
                 cached_tokens=req.prefix_len,
             )
         else:
-            if chunk_limit <= 0:
+            if chunk_limit <= 0 or has_chunked_req or self.new_chunked_req is not None:
                 return AddReqResult.OTHER
 
             # Chunked prefill
@@ -2108,7 +2116,9 @@ class PrefillAdder:
             return AddReqResult.NO_TOKEN
 
         if req.sampling_params.ignore_eos and self.tree_cache.disable:
-            return self.add_one_req_ignore_eos(req, truncation_align_size)
+            return self.add_one_req_ignore_eos(
+                req, truncation_align_size, has_chunked_req=has_chunked_req
+            )
 
         max_new = self._swa_new_tokens(req)
         total_tokens, state_slots = self._prefill_charge(req)
@@ -2360,7 +2370,7 @@ class PrefillAdder:
                 return AddReqResult.OTHER
             max_new_tokens = 0
         elif chunk_tokens_limit is not None and chunk_fit_tokens > chunk_tokens_limit:
-            if has_chunked_req:
+            if has_chunked_req or self.new_chunked_req is not None:
                 # Only one unfinished chunked request can be tracked; a
                 # continuation cut short by memory leaves chunk budget to spare.
                 return AddReqResult.OTHER

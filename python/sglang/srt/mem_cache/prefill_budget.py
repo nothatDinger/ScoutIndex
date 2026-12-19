@@ -124,6 +124,11 @@ class PrefillBudget:
     def ceil_paged_tokens(self, tokens: int) -> int:
         return -(-tokens // self.page_size) * self.page_size
 
+    def account_running_requests(self, running_reqs, token_offset_fn) -> None:
+        """Reserve decode headroom for active requests outside ``running_batch``
+        or across shared sub-pools."""
+        return None
+
     def prepare_load_back(
         self,
         *,
@@ -565,9 +570,43 @@ class SWAPrefillBudget(PrefillBudget):
 class DSV4HiSparsePrefillBudget(SWAPrefillBudget):
     """Keep Full (including future decode) and physical prefill pages separate."""
 
+    admits_whole_requests = True
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.c4_offset = self.allocator.pending_c4()
+
+    def account_running_requests(self, running_reqs, token_offset_fn) -> None:
+        staged_queue = getattr(self.allocator, "ack_staging_queue", None)
+        staged_reqs = tuple(staged_queue) if staged_queue is not None else ()
+        for req in staged_reqs:
+            self.total_offset += token_offset_fn(req)
+        if self.allocator.shared_blocks is None or self.req_ring:
+            return
+        window = getattr(self.tree_cache, "sliding_window_size", None)
+        if not window or window <= 0:
+            return
+        from sglang.srt.environ import envs
+        from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+
+        eviction_interval = max(1, envs.SGLANG_SWA_EVICTION_INTERVAL.get())
+        p = self.page_size
+        peak_swa = (-(-(window + eviction_interval) // p) + 1) * p
+        sub_pool = BaseSWAKVPool.WINDOW_SUB_POOL
+        for req in (*running_reqs, *staged_reqs):
+            kv = getattr(req, "kv", None)
+            if kv is None or not getattr(kv, "holds_kv", False):
+                continue
+            rem_new = max(
+                0,
+                req.sampling_params.max_new_tokens - len(req.output_ids),
+            )
+            alloc_now = self.ceil_paged_tokens(kv.kv_allocated_len)
+            if kv.kv_allocated_len + rem_new <= alloc_now:
+                continue
+            held_now = max(0, alloc_now - kv.get_evicted_seqlen(sub_pool))
+            if held_now < peak_swa:
+                self.swa_offset += peak_swa - held_now
 
     def _available_and_evictable(self):
         blocks = self.allocator.shared_blocks
@@ -581,6 +620,100 @@ class DSV4HiSparsePrefillBudget(SWAPrefillBudget):
         if self.allocator.shared_blocks is not None:
             return PrefillBudget.has_capacity(self)
         return super().has_capacity()
+
+    def available_chunk_tokens(self, chunk_limit: int) -> int | None:
+        # Defer SWA window clamping to fit_chunk so shared blocks can be
+        # borrowed before deciding whether a continuation fits or parks.
+        if self.allocator.shared_blocks is None:
+            return super().available_chunk_tokens(chunk_limit)
+        return PrefillBudget.available_chunk_tokens(self, chunk_limit)
+
+    def _others_hold_memory(self, req) -> bool:
+        if self.total_offset > 0 or self.current_offset > 0 or self.swa_offset > 0:
+            return True
+        kv = getattr(req, "kv", None)
+        req_row = getattr(kv, "req_pool_idx", None)
+        if any(
+            row != req_row and claim > 0
+            for row, claim in self.allocator.prefill_claims.items()
+        ):
+            return True
+        staged = getattr(self.allocator, "ack_staging_queue", None)
+        if staged is not None and len(staged) > 0:
+            return True
+        req_pool = getattr(self.tree_cache, "req_to_token_pool", None)
+        if (
+            req_pool is not None
+            and hasattr(req_pool, "size")
+            and hasattr(req_pool, "available_size")
+            and req_pool.size - req_pool.available_size() > int(req_row is not None)
+        ):
+            return True
+        blocks = self.allocator.shared_blocks
+        req_alloc = self.ceil_paged_tokens(getattr(kv, "kv_allocated_len", 0))
+        return (
+            blocks is not None
+            and blocks.capacity(0) - blocks.pools[0].available_size() > req_alloc
+        )
+
+    def _chunk_fits(
+        self,
+        tokens: int,
+        *,
+        extend_input_len: int,
+        max_new_tokens: int,
+        cached: int,
+    ) -> bool:
+        decode_tokens = max_new_tokens if tokens >= extend_input_len else 0
+        paged = self.ceil_paged_tokens(tokens)
+        full = paged + self.page_size + decode_tokens
+        if not self._fits(full, tokens, cached, decode_tokens, tokens):
+            return False
+        return (
+            full <= min(self.remaining_current, self.remaining_total)
+            and self.swa_tokens(paged, decode_tokens, chunk_limit=tokens)
+            <= self.remaining_window_tokens
+        )
+
+    def fit_chunk(
+        self,
+        req,
+        *,
+        extend_input_len: int,
+        max_new_tokens: int,
+        chunk_limit: int,
+        state_slots: int = 0,
+        request_rows: int = 0,
+        chunk_align: int | None = None,
+    ) -> int | None:
+        candidate = min(extend_input_len, chunk_limit)
+        if candidate <= 0:
+            return None
+        req_row = getattr(getattr(req, "kv", None), "req_pool_idx", None)
+        cached = int(
+            req_row in self.allocator.prefill_claims
+            or getattr(req, "prefix_len", 0) > 0
+        )
+        if self._chunk_fits(
+            candidate,
+            extend_input_len=extend_input_len,
+            max_new_tokens=max_new_tokens,
+            cached=cached,
+        ):
+            return chunk_limit
+        if self._others_hold_memory(req):
+            return None
+        cap = largest_fitting_chunk(
+            lambda tokens: self._chunk_fits(
+                tokens,
+                extend_input_len=extend_input_len,
+                max_new_tokens=max_new_tokens,
+                cached=cached,
+            ),
+            candidate,
+            chunk_granule(self.page_size, chunk_align),
+        )
+        return min(chunk_limit, cap) if cap > 0 else None
 
     def _claim(self, length):
         return max(self.allocator.padded_buffer_size, self.allocator.prefill_c4(length))
@@ -598,7 +731,7 @@ class DSV4HiSparsePrefillBudget(SWAPrefillBudget):
         # Even one chunk needs a window block. An impossible prompt should
         # be rejected instead of sitting forever at the front of the queue.
         if not cached and not blocks.fits_empty(
-            length, self.page_size, self._claim(length)
+            max(full, length), self.page_size, self._claim(length)
         ):
             self.unschedulable = True
             return False
@@ -624,13 +757,15 @@ class DSV4HiSparsePrefillBudget(SWAPrefillBudget):
         return super().check_prefill(**request)
 
     def can_allocate_prefill(self, **request):
+        admitted_limit = request.get("admitted_chunk_limit")
+        limit = request["chunk_limit"] if admitted_limit is None else admitted_limit
         return self._fits(
-            request["paged_input"],
+            request["paged_input"] + request["max_new_tokens"],
             request["extend_input_len"],
             request.get("cached_tokens", 0),
             request["max_new_tokens"],
-            request["chunk_limit"],
-        ) and super().can_allocate_prefill(**request)
+            limit,
+        ) and super().can_allocate_prefill(**{**request, "chunk_limit": limit})
 
     def reserve(self, extend_input_len, max_new_tokens, **kwargs):
         if not kwargs.get("is_chunked_continuation") and not kwargs.get(

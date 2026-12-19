@@ -151,7 +151,10 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         super().__init__(size, page_size, dtype, device, kvcache, need_sort)
         self.num_pages = size // page_size
         self.debug_mode = envs.SGLANG_DEBUG_MEMORY_POOL.get()
-        self.use_triton_kernels = current_platform.capabilities.supports_triton
+        self.use_triton_kernels = (
+            current_platform.capabilities.supports_triton
+            and torch.device(device).type != "cpu"
+        )
         self.supports_fused_decode_write = (
             type(self) is PagedTokenToKVPoolAllocator
             and self.use_triton_kernels

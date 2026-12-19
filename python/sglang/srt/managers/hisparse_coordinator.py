@@ -698,6 +698,8 @@ class HiSparseCoordinator:
         self.ack_staging_queue = IndexedReqList(
             ListKind.HISPARSE_STAGING, req_of=lambda x: x.req
         )
+        if self.is_dsv4_hisparse:
+            self.token_to_kv_pool_allocator.ack_staging_queue = self.ack_staging_queue
         self.decode_producer_stream = None
         self._backup_done_event = device_module.Event()
         self._has_pending_backup = False

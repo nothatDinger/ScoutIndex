@@ -521,6 +521,280 @@ class TestDeepSeekV4HiSparseAllocator(CustomTestCase):
         self.assertEqual(arena.transfers, 2)
         self.assertEqual(arena.capacity(0), 3 * block_tokens)
 
+    def test_shared_chunked_continuation_borrows_swa_and_blocks_second_chunked_req(
+        self,
+    ):
+        """Reproduce the shared-mode chunked prefill crash:
+        1) A continuing chunk whose current SWA free list has < chunk_limit tokens
+           must borrow SWA blocks via fit_chunk() and run the full chunk.
+        2) Even when chunked_req_limit leaves rem_chunk_tokens > 0 on an unfinished
+           chunk, an ignore_eos waiting prompt must NOT create a second new_chunked_req.
+        3) When all blocks are busy, fit_chunk() parks if other requests hold memory,
+           and shrinks onto the page grid when the chunked request is alone.
+        """
+        from array import array
+        from contextlib import contextmanager
+
+        from sglang.srt.managers.schedule_batch import Req
+        from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        allocator = self._shared_allocator(counts=(10, 1, 14))
+        arena = allocator.shared_blocks
+        main, swa, c4 = arena.pools
+
+        # Consume 256 of the single 768-token SWA block so free SWA is 512
+        # (available - page_size = 256 < 4096), matching the premature cut trigger.
+        held_swa = swa.alloc(256)
+        self.assertIsNotNone(held_swa)
+        self.assertEqual(swa.available_size(), 512)
+
+        @contextmanager
+        def noop_lock(*_args, **_kwargs):
+            yield None
+
+        cache = SimpleNamespace(
+            disable=True,
+            sliding_window_size=128,
+            full_evictable_size=lambda: 0,
+            window_evictable_size=lambda _name: 0,
+            supports_mamba=lambda: False,
+            supports_prefix_sharing=lambda: False,
+            supports_swa=lambda: True,
+            buffer_pipeline=None,
+            req_to_token_pool=SimpleNamespace(size=16, available_size=lambda: 15),
+        )
+
+        resumed = Req(
+            "resumed",
+            None,
+            array("q", [1] * 32768),
+            SamplingParams(max_new_tokens=512, ignore_eos=True),
+        )
+        resumed.init_next_round_input()
+        resumed.prefix_len = 4096
+        resumed.extend_end = 4096
+        resumed.kv.req_pool_idx = 1
+        resumed.kv.kv_allocated_len = 4096
+        allocator.record_prefill(1, 4096, 32768)
+
+        adder = PrefillAdder(
+            page_size=256,
+            tree_cache=cache,
+            token_to_kv_pool_allocator=allocator,
+            running_batch=SimpleNamespace(
+                reqs=[], batch_size=lambda: 0, is_empty=lambda: True
+            ),
+            new_token_ratio=1.0,
+            rem_input_tokens=32768,
+            rem_chunk_tokens=4096,
+        )
+        adder._lock_node = noop_lock
+
+        # 1) Continuation borrows SWA blocks from Full/C4 and runs the full 4096 chunk.
+        self.assertIs(adder.add_chunked_req(resumed), resumed)
+        self.assertIn(resumed, adder.can_run_list)
+        self.assertEqual(resumed.extend_len, 4096)
+        self.assertEqual(adder.rem_chunk_tokens, 0)
+        self.assertGreater(arena.transfers, 0)
+
+        # 2) With chunked_req_limit < rem_chunk_tokens, rem_chunk_tokens > 0 remains
+        # while resumed is still unfinished; ignore_eos waiting req must stop with OTHER
+        # and leave new_chunked_req as None.
+        resumed.prefix_len = 8192
+        resumed.extend_end = 8192
+        resumed.kv.kv_allocated_len = 8192
+        allocator.record_prefill(1, 8192, 32768)
+
+        adder2 = PrefillAdder(
+            page_size=256,
+            tree_cache=cache,
+            token_to_kv_pool_allocator=allocator,
+            running_batch=SimpleNamespace(
+                reqs=[], batch_size=lambda: 0, is_empty=lambda: True
+            ),
+            new_token_ratio=1.0,
+            rem_input_tokens=32768,
+            rem_chunk_tokens=4096,
+        )
+        adder2._lock_node = noop_lock
+        adder2.chunked_req_limit = 2048
+        self.assertIs(adder2.add_chunked_req(resumed), resumed)
+        self.assertEqual(resumed.extend_len, 2048)
+        self.assertEqual(adder2.rem_chunk_tokens, 2048)
+
+        waiting = Req(
+            "waiting",
+            None,
+            array("q", [2] * 32768),
+            SamplingParams(max_new_tokens=512, ignore_eos=True),
+        )
+        waiting.init_next_round_input()
+        res = adder2.add_one_req(
+            waiting, has_chunked_req=True, truncation_align_size=None
+        )
+        self.assertEqual(res, AddReqResult.OTHER)
+        self.assertIsNone(adder2.new_chunked_req)
+        self.assertEqual(adder2.can_run_list, [resumed])
+
+        # 3) Exhaust donor blocks: parks when another request holds memory, shrinks when alone.
+        tight = self._shared_allocator(counts=(1, 2, 1))
+        tight.record_prefill(1, 4096, 8192)
+        resumed_tight = Req(
+            "tight",
+            None,
+            array("q", [3] * 8192),
+            SamplingParams(max_new_tokens=256, ignore_eos=True),
+        )
+        resumed_tight.init_next_round_input()
+        resumed_tight.prefix_len = 4096
+        resumed_tight.extend_end = 4096
+        resumed_tight.kv.req_pool_idx = 1
+        resumed_tight.kv.kv_allocated_len = 4096
+
+        # Another request holds a row -> fit_chunk parks (returns None).
+        cache_busy = SimpleNamespace(
+            **{
+                **cache.__dict__,
+                "req_to_token_pool": SimpleNamespace(
+                    size=16, available_size=lambda: 14
+                ),
+            }
+        )
+        budget_busy = tight.create_prefill_budget(cache_busy)
+        self.assertIsNone(
+            budget_busy.fit_chunk(
+                resumed_tight,
+                extend_input_len=4096,
+                max_new_tokens=256,
+                chunk_limit=4096,
+            )
+        )
+
+        # Lone request -> fit_chunk shrinks onto 256-token page grid and makes progress.
+        budget_alone = tight.create_prefill_budget(cache)
+        shrunk = budget_alone.fit_chunk(
+            resumed_tight,
+            extend_input_len=4096,
+            max_new_tokens=256,
+            chunk_limit=4096,
+        )
+        self.assertIsNotNone(shrunk)
+        self.assertGreater(shrunk, 0)
+        self.assertLess(shrunk, 4096)
+        self.assertEqual(shrunk % 256, 0)
+
+    def test_shared_budget_accounts_staged_decode_and_oscillating_swa_pages(self):
+        from array import array
+
+        from sglang.srt.managers.schedule_batch import Req
+        from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        allocator = self._shared_allocator(counts=(2, 2, 2))
+        sub_pool = BaseSWAKVPool.WINDOW_SUB_POOL
+
+        def make_req(rid, allocated_len, evicted_len, max_new=512, decoded=0):
+            req = Req(
+                rid,
+                None,
+                array("q", [1] * allocated_len),
+                SamplingParams(max_new_tokens=max_new, ignore_eos=True),
+            )
+            req.output_ids.extend([1] * decoded)
+            req.kv.req_pool_idx = 1
+            req.kv.kv_allocated_len = allocated_len
+            req.kv.set_evicted_seqlen(sub_pool, evicted_len)
+            return req
+
+        # Staged request holding 1 SWA page (256 tokens) -> +256 SWA, +512 Full.
+        staged_single_page = make_req("staged", 4096, 3840, max_new=512)
+        # Running request already holding 2 SWA pages (512 tokens) -> +0 SWA.
+        running_peak = make_req("peak", 4097, 3840, max_new=512, decoded=1)
+        # Running request finishing inside its current page -> +0 SWA.
+        running_done_soon = make_req("soon", 3850, 3584, max_new=10, decoded=0)
+
+        allocator.ack_staging_queue = [staged_single_page]
+        tree = SimpleNamespace(
+            sliding_window_size=128,
+            window_evictable_size=lambda _name: 0,
+            full_evictable_size=lambda: 0,
+        )
+        budget = allocator.create_prefill_budget(tree)
+        budget.account_running_requests(
+            [running_peak, running_done_soon],
+            lambda r: max(0, r.sampling_params.max_new_tokens - len(r.output_ids)),
+        )
+        self.assertEqual(budget.total_offset, 512)
+        self.assertEqual(budget.swa_offset, 256)
+
+    def test_hisparse_prefill_completion_retires_out_of_window_swa_pages(self):
+        from array import array
+
+        from sglang.srt.managers.schedule_batch import Req
+        from sglang.srt.mem_cache.allocation import retire_window
+        from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+        from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+        from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        # CPU paged allocator must never activate Triton kernels even if platform reports support.
+        with patch(
+            "sglang.srt.mem_cache.allocator.paged.current_platform"
+        ) as mock_platform:
+            mock_platform.capabilities.supports_triton = True
+            cpu_paged = PagedTokenToKVPoolAllocator(
+                512, 256, torch.uint8, "cpu", None, False
+            )
+            self.assertFalse(cpu_paged.use_triton_kernels)
+
+        allocator = self._shared_allocator(counts=(1, 6, 2))
+        arena = allocator.shared_blocks
+        _, swa, c4 = arena.pools
+        req_to_token_pool = ReqToTokenPool(
+            size=4,
+            row_width=8192,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        storage = kv_storage_of(req_to_token_pool, allocator)
+        storage.bind_window_retention(128, None)
+
+        req = Req(
+            "prefill-done",
+            None,
+            array("q", [1] * 4096),
+            SamplingParams(max_new_tokens=512, ignore_eos=True),
+        )
+        req_to_token_pool.alloc([req])
+        zero = torch.tensor([0], dtype=torch.int64)
+        seq = torch.tensor([4096], dtype=torch.int64)
+        locs = allocator.alloc_extend(
+            zero, zero, seq, seq, torch.tensor([-1], dtype=torch.int64), 4096
+        )
+        self.assertIsNotNone(locs)
+        req_to_token_pool.write((req.kv.req_pool_idx, slice(0, 4096)), locs)
+        req.kv.kv_allocated_len = 4096
+        req.kv.kv_committed_len = 4096
+        req.extend_end = 4096
+
+        swa_before = swa.available_size()
+        tree_cache = SimpleNamespace(
+            req_to_token_pool=req_to_token_pool,
+            token_to_kv_pool_allocator=allocator,
+            supports_swa=lambda: True,
+            supports_prefix_sharing=lambda: False,
+            window_retention=lambda _r: ((BaseSWAKVPool.WINDOW_SUB_POOL, 128, None),),
+        )
+        retire_window(req, req.extend_end, tree_cache)
+        # 15 of the 16 prefill SWA pages (3840 tokens = 5 complete 3-page SWA blocks)
+        # are immediately retired, leaving only the single trailing page [3840, 4096).
+        self.assertEqual(swa.available_size() - swa_before, 15 * 256)
+        self.assertEqual(req.kv.get_evicted_seqlen(BaseSWAKVPool.WINDOW_SUB_POOL), 3840)
+        # Reclaimed complete SWA blocks are immediately borrowable by C4/Full.
+        self.assertTrue(arena.ensure(c4=c4.available_size() + 5 * 1536))
+        self.assertEqual(arena.transfers, 5)
+
     def test_free_returns_c4_slots(self):
         """Freeing a request's logical row must return the C4 HiSparse slots its
         compressed tokens were mapped to."""

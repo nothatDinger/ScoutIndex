@@ -357,6 +357,7 @@ class HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
 class DeepSeekV4HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
     shared_blocks = None
     padded_buffer_size = 0
+    ack_staging_queue = None
 
     def check_decode_capacity(
         self, *, num_tokens, tree_cache, requests=None, spec_algorithm=None
@@ -493,6 +494,12 @@ class DeepSeekV4HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
             f"#hisparse-available-size: "
             f"{self.hisparse_attn_allocator.available_size()}, "
         )
+        if self.shared_blocks is not None:
+            owners = tuple(self.shared_blocks.owners.count(i) for i in range(3))
+            msg += (
+                f"shared_blocks(full,swa,c4)={owners}, "
+                f"transfers={self.shared_blocks.transfers}, "
+            )
         return msg
 
     def translate_loc_from_full_to_swa(self, kv_indices: torch.Tensor):
