@@ -98,6 +98,21 @@ class TestAPassDecidingStillSeesUnset(CustomTestCase):
     would never be declared.
     """
 
+    def test_model_swa_ratio_keeps_request_based_sizing(self):
+        from sglang.srt.arg_groups.kv_cache_hook import handle_cache_compatibility
+
+        for raw in (None, 0.1, 0.25):
+            with self.subTest(raw=raw):
+                args = _resolved(swa_full_tokens_ratio=raw)
+                if raw is None:
+                    declare_resolution(args, "deepseek_v4", swa_full_tokens_ratio=0.1)
+                handle_cache_compatibility(args)
+                cfg = resolving_view(args)
+                self.assertIs(
+                    cfg._swa_full_tokens_ratio_explicitly_set, raw is not None
+                )
+                self.assertEqual(cfg.swa_full_tokens_ratio, 0.1 if raw is None else raw)
+
     def test_a_family_that_tests_is_none_still_fires(self):
         server_args = _resolved()
         cfg = resolving_view(server_args)

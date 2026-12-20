@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import nullcontext
 from typing import (
     Any,
@@ -653,14 +654,38 @@ class DeepSeekV4IndexerPool(KVCache):
             self.size, self.page_size, self.global_page_size
         )
 
+        placement = None
+        if self.offload_to_cpu and envs.SGLANG_DSV4_CPU_INDEXER_NUMA_NODES.get():
+            from sglang.srt.layers.attention.dsv4.cpu_numa import index_placement
+
+            placement = index_placement()
+            logger.info(
+                "C4 Index K host NUMA node=%d layers=%d bytes=%d gpu_prefix=%d",
+                placement.node,
+                self.layer_num - self.gpu_prefix,
+                (self.layer_num - self.gpu_prefix) * num_pages * page_bytes,
+                self.gpu_prefix,
+            )
+
         def allocate(shape, *, resident=False):
             if not self.offload_to_cpu or resident:
                 return torch.zeros(shape, dtype=torch.uint8, device=self.device)
             from sglang.srt.mem_cache.pool_host.common import alloc_mapped_host_buffer
 
             host, device_view = alloc_mapped_host_buffer(
-                shape, torch.uint8, self.device
+                shape,
+                torch.uint8,
+                self.device,
+                **({"placement": placement} if placement else {}),
             )
+            if placement and not self.host_buffers:
+                logger.info(
+                    "C4 first host Index K pid=%d node=%d ptr=%#x bytes=%d",
+                    os.getpid(),
+                    placement.node,
+                    host.data_ptr(),
+                    host.nbytes,
+                )
             self.host_buffers.append(host)
             # Persistent CPU backing for prefill backups, PD and decode.
             return device_view

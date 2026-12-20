@@ -9,6 +9,7 @@ the layer pointers, or teaching attention kernels a new page table.
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
 from functools import partial
 from math import lcm
@@ -122,6 +123,8 @@ class SharedKVBlocks:
         )
         self.storage = torch.zeros(layout.nbytes, dtype=torch.uint8, device=device)
         self.transfers = 0
+        self.sync_ns = 0
+        self.last_shortfall = None
         num_blocks = sum(layout.counts)
         self._block_pages = tuple(
             torch.tensor(
@@ -200,9 +203,11 @@ class SharedKVBlocks:
         pages go through the normal reuse guard. The slow path runs between
         forwards, never inside a captured graph.
         """
+        self.last_shortfall = None
         demand = (full, swa, c4)
         free = [pool.available_size() for pool in self.pools]
         if full > self.full_headroom():
+            self.last_shortfall = "full_live_limit"
             return False
         if all(need <= avail for need, avail in zip(demand, free)):
             return True
@@ -215,6 +220,9 @@ class SharedKVBlocks:
             deficits.extend([i] * max(0, -spare))
             surplus.append(max(spare, 0))
         if sum(surplus) < len(deficits):
+            self.last_shortfall = "shared_blocks_" + "_".join(
+                ("full", "swa", "c4")[i] for i in sorted(set(deficits))
+            )
             return False
 
         if self.storage.is_cuda and torch.cuda.is_current_stream_capturing():
@@ -249,12 +257,15 @@ class SharedKVBlocks:
             if not deficits:
                 break
         if deficits:
+            self.last_shortfall = "shared_fragmentation"
             return False
 
         # A new owner may write from another stream. Fence only on a real
         # ownership change, never on a failed probe or an ordinary token.
         if self.storage.is_cuda:
+            start = time.perf_counter_ns()
             torch.cuda.synchronize(self.storage.device)
+            self.sync_ns += time.perf_counter_ns() - start
         owners = self.owners.copy()
         donated = ([], [], [])
         received = ([], [], [])

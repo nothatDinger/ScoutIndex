@@ -593,11 +593,14 @@ def handle_cache_compatibility(server_args: Any) -> None:
                 "both build a decode host pool."
             )
 
+    # A family default (e.g. DeepSeek V4's 0.1) is already visible through
+    # cfg. Only raw operator input should override the request-based SWA cap.
     if cfg._swa_full_tokens_ratio_explicitly_set is None:
         declare_resolution(
             server_args,
             "_handle_cache_compatibility",
-            _swa_full_tokens_ratio_explicitly_set=cfg.swa_full_tokens_ratio is not None,
+            _swa_full_tokens_ratio_explicitly_set=server_args.swa_full_tokens_ratio
+            is not None,
         )
     if cfg._max_running_requests_explicitly_set is None:
         # The record, not the view: a model's default (DeepSeek-V4's) is declared earlier.

@@ -1115,6 +1115,9 @@ class C4IndexerBackendMixin:
                 compress_layer_id = token_to_kv_pool.layer_mapping[
                     c4_indexer.layer_id
                 ].compress_layer_id
+                trace_swap = cpu_indexer is not None and graph_mode == "in_graph"
+                if trace_swap:
+                    cpu_indexer.mark_swap(prediction)
                 core_metadata.c4_sparse_page_indices = (
                     hisparse_coordinator.swap_in_selected_pages(
                         req_pool_indices=forward_batch.req_pool_indices,
@@ -1123,6 +1126,8 @@ class C4IndexerBackendMixin:
                         layer_id=compress_layer_id,
                     )
                 )
+                if trace_swap:
+                    cpu_indexer.mark_swap(prediction, end=True)
             else:
                 # flash_mla C4 attention requires int32 page indices.
                 core_metadata.c4_sparse_page_indices = (

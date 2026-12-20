@@ -1,3 +1,4 @@
+import gc
 import json
 import os
 import unittest
@@ -74,6 +75,165 @@ class _FakeEvent:
 
 
 class TestC4CPUIndexer(unittest.TestCase):
+    def test_dual_socket_plan_shares_only_with_peers_and_respects_quota(self):
+        from sglang.srt.layers.attention.dsv4.cpu_numa import (
+            _placement,
+            _plan_placement,
+        )
+
+        nodes = (0, 1, 0, 1)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for cpu in range(16):
+                path = root / f"cpu{cpu}" / "topology"
+                path.mkdir(parents=True)
+                (path / "thread_siblings_list").write_text(f"{cpu % 8},{cpu % 8 + 8}")
+
+            def plan(rank, threads=0, quota=16, allowed=None):
+                local = {c for c in range(16) if c % 8 // 4 == nodes[rank]}
+                return _plan_placement(
+                    nodes,
+                    rank,
+                    threads,
+                    local if allowed is None else allowed,
+                    local,
+                    root,
+                    quota,
+                )
+
+            self.assertEqual(
+                [plan(i).cpus for i in range(4)], [(0, 1), (4, 5), (2, 3), (6, 7)]
+            )
+            self.assertEqual(plan(3, quota=4).cpus, (5,))
+            self.assertEqual(plan(2, threads=1, allowed={1, 2, 9, 10}).cpus, (2,))
+            with self.assertRaisesRegex(ValueError, "physical cores"):
+                plan(2, threads=3)
+            with self.assertRaisesRegex(ValueError, "cpuset"):
+                plan(3, allowed={0, 1})
+            for bad in ("0,1", "0,0,-1,1", "0,,1,1"):
+                with self.assertRaisesRegex(ValueError, "local rank"):
+                    _placement(bad, 0, 4, 1)
+
+    def test_explicit_placement_is_shared_by_pool_and_worker(self):
+        from sglang.srt.layers.attention.dsv4 import cpu_indexer, cpu_numa
+
+        placement = cpu_numa.IndexPlacement(1, (4, 5))
+        host = torch.empty(320, 132, dtype=torch.uint8)
+        with (
+            envs.SGLANG_DSV4_CPU_INDEXER_NUMA_NODES.override("1"),
+            envs.SGLANG_INDEX_LAYER_AHEAD.override(True),
+            envs.SGLANG_DSV4_CPU_INDEXER_PIN_CORES.override(True),
+            envs.SGLANG_DSV4_C4_INDEX_GRAPH_MODE.override("in_graph"),
+            envs.SGLANG_DSV4_C4_FIRST_CSA_GPU.override(False),
+            patch.object(cpu_numa, "_placement", return_value=placement),
+            patch(
+                "sglang.srt.mem_cache.pool_host.common.alloc_mapped_host_buffer",
+                return_value=(host, host.view_as(host)),
+            ) as allocate,
+        ):
+            DeepSeekV4IndexerPool(
+                256,
+                64,
+                torch.uint8,
+                128,
+                1,
+                "cuda",
+                False,
+                use_fp4_indexer=False,
+                offload_to_cpu=True,
+            )
+            self.assertEqual(allocate.call_args.kwargs["placement"], placement)
+            indexer = CPUDecodeIndexer(64)
+            self.assertEqual(indexer.num_threads, 2)
+            self.assertEqual(
+                cpu_indexer._resolve_worker_core_affinity(0, 2, 0, 1), (4, 5)
+            )
+
+    @unittest.skipUnless(hasattr(os, "sched_getaffinity"), "Linux affinity")
+    def test_numa_mapping_first_touch_and_registration_lifetime(self):
+        from sglang.srt.layers.attention.dsv4.cpu_numa import IndexPlacement
+        from sglang.srt.mem_cache.pool_host import common
+
+        original = os.sched_getaffinity(0)
+        placement = IndexPlacement(0, (min(original),))
+        calls = []
+        real_memset = common.ctypes.memset
+
+        def touch(ptr, fill, size):
+            calls.append(("touch", os.sched_getaffinity(0)))
+            return real_memset(ptr, fill, size)
+
+        with (
+            patch.object(
+                common,
+                "_bind_index_pages",
+                side_effect=lambda p, n, node: calls.append(("bind", node)),
+            ),
+            patch.object(common.ctypes, "memset", side_effect=touch),
+            patch.object(
+                common,
+                "_cuda_host_register",
+                side_effect=lambda raw: calls.append(("register", raw.sum().item())),
+            ),
+            patch.object(
+                common,
+                "_cuda_host_unregister",
+                side_effect=lambda raw: calls.append(("unregister", raw[0].item())),
+            ),
+        ):
+            host = common._alloc_numa_index((256, 132), torch.uint8, placement)
+            self.assertEqual(os.sched_getaffinity(0), original)
+            self.assertEqual(
+                calls, [("bind", 0), ("touch", set(placement.cpus)), ("register", 0)]
+            )
+            alias = host[0]
+            alias[0] = 23
+            del host
+            gc.collect()
+            self.assertEqual(len(calls), 3)
+            del alias
+            gc.collect()
+            self.assertEqual(calls[-1], ("unregister", 23))
+
+    @unittest.skipUnless(
+        torch.cuda.is_available()
+        and not torch.version.hip
+        and hasattr(os, "sched_getaffinity"),
+        "requires Linux and NVIDIA CUDA",
+    )
+    def test_numa_index_cuda_mapping(self):
+        from sglang.srt.layers.attention.dsv4.cpu_numa import IndexPlacement
+        from sglang.srt.mem_cache.pool_host.common import alloc_mapped_host_buffer
+
+        affinity = os.sched_getaffinity(0)
+        cpu = min(affinity)
+        nodes = list(Path(f"/sys/devices/system/cpu/cpu{cpu}").glob("node[0-9]*"))
+        if not nodes:
+            self.skipTest("No NUMA topology in sysfs")
+        placement = IndexPlacement(int(nodes[0].name[4:]), (cpu,))
+        host, view = alloc_mapped_host_buffer(
+            (256, 132), torch.uint8, "cuda", placement=placement
+        )
+        self.assertEqual(os.sched_getaffinity(0), affinity)
+        self.assertTrue(host.is_pinned())
+        host.fill_(17)
+        self.assertEqual(view.sum().item(), 17 * host.numel())
+        view.fill_(29)
+        torch.cuda.synchronize()
+        self.assertEqual(host.sum().item(), 29 * host.numel())
+
+    def test_stage_clocks_leave_absent_stages_zero(self):
+        stage = c4_timing.C4Stage
+        stamps = [0] * 32
+        for slot in (-1, 0, 1):
+            for pair in stage:
+                stamps[pair.offset(slot)] = 100
+                stamps[pair.offset(slot, True)] = 100 + (slot + 2) * 1000000
+        stamps[stage.GATHER.offset(0)] = 0
+        self.assertEqual(c4_timing.stage_intervals(stamps, -1)["swap_ms"], 1)
+        self.assertEqual(c4_timing.stage_intervals(stamps, 0)["tp_gather_ms"], 0)
+        self.assertEqual(c4_timing.stage_intervals(stamps, 1)["d2h_wait_ms"], 3)
+
     def test_sample_only_consecutive_decode_and_defer_readout(self):
         with TemporaryDirectory() as tmp, patch.object(c4_timing, "_event", _FakeEvent):
             timing = c4_timing.C4Timing(tmp, 5, 0)
@@ -2647,6 +2807,9 @@ class TestC4CPUIndexer(unittest.TestCase):
                 self.assertEqual(len(samples), 2)
                 for sample, slots in zip(samples, (64, 0), strict=True):
                     self.assertEqual(len(sample["layers"]), count)
+                    self.assertIn("observed_cpus", sample)
+                    self.assertGreaterEqual(sample["worker_idle_wait_ms"], 0)
+                    self.assertGreaterEqual(sample["previous_step_wait_ms"], 0)
                     if gpu_first:
                         first = sample["layers"][0]
                         self.assertTrue(first["gpu_resident"])
@@ -2654,6 +2817,12 @@ class TestC4CPUIndexer(unittest.TestCase):
                         self.assertIsNone(first["submit_ns"])
                     for i, layer in enumerate(sample["layers"]):
                         self.assertEqual(layer["layer"], 2 * i)
+                        self.assertGreater(layer["swap_ms"], 0)
+                        if i:
+                            self.assertEqual(layer["tp_gather_ms"], 0)
+                            self.assertEqual(layer["prefetch_join_ms"] > 0, prefetch)
+                            self.assertGreaterEqual(layer["d2h_wait_ms"], 0)
+                            self.assertEqual(layer["tail_merge_ms"], layer["h2d_ms"])
                         self.assertEqual(layer["predicted"], i > 0)
                         self.assertEqual(layer["staged_next"], i < count - 1)
                         self.assertEqual(layer["slots"], slots)

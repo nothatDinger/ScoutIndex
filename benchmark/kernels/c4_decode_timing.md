@@ -2,6 +2,66 @@
 
 Use a single NVIDIA CUDA node with one TP group, graph replay, HiSparse and ordinary single-token decode. The examples use DeepSeek-V4-Flash, TP4 and 32 active requests. The switches only select the measurement and index schedule. Keep the model, runtime flags, HiSparse configuration, prompts, request concurrency, generation length and CPU placement fixed across launches. Check that the GPU-resident index fits and both runs actually maintain the requested batch size.
 
+## Place CPU scoring and Index K on two sockets
+
+On a Linux CUDA decode server, select one NUMA node per local model rank.
+For TP4 with two ranks on each node, use the following environment with
+the CPU scoring command below. Check `nvidia-smi topo -m` and
+`lscpu -e=CPU,CORE,SOCKET,NODE` first. Node numbers can differ from socket IDs.
+
+```bash
+export SGLANG_DSV4_CPU_INDEXER_NUMA_NODES=0,0,1,1
+export SGLANG_DSV4_CPU_INDEXER_PIN_CORES=1
+export SGLANG_DSV4_CPU_INDEXER_THREADS=11
+export SGLANG_AUTO_NUMA_BIND=0
+```
+
+Use a common allowed CPU mask for ranks sharing a node. Disabling automatic
+process binding is useful when all four GPUs sit on one socket. If the GPUs
+already span both sockets and rank placement matches, the process can stay
+GPU-local. Avoid conflicting `--numa-node` or external CPU masks. Zero threads
+selects the physical cores available per node-local peer, capped by the
+shared cgroup CPU quota per rank. Explicit thread counts must fit. Reserve
+cores for prefill and communication.
+
+This opt-in path targets the layer-ahead in-graph mailbox. It binds the
+host index mapping before first touch and CUDA registration. If `mbind`
+is unavailable it warns and uses local first touch. Check the logged PID
+and first host Index K address in `/proc/PID/numa_maps` and the sampled
+`pinned_cpus` and `observed_cpus`. Unused OpenMP lanes can report -1.
+Unset the node list to restore the existing allocator and placement.
+For request-sized HiSparse, omit `--swa-full-tokens-ratio` to size SWA
+by request demand. An explicit ratio still sets a lower bound.
+
+## Measure unpadded decode concurrency
+
+For scheduler logs alone set `SGLANG_DSV4_C4_DECODE_STATS_DIR` to a fresh
+directory. It defaults to the C4 timing directory when that is set.
+The lead scheduler logs each decode launch, including size changes and
+eager steps. Use a separate directory per run and TP group.
+
+```bash
+python benchmark/kernels/analyze_c4_timing.py /tmp/c4-ingraph --decode-only --trim 100 --window 128
+```
+
+`decode_bs` counts requests in the batch being dispatched before graph
+padding. `running_bs` is the scheduler snapshot and can lag a merge.
+The sustained value is the best minimum over a window of consecutive
+launches without an idle gap. The launch interval is a host metric.
+Admission stops count polling decisions, including repeated attempts.
+Pool free counts are snapshots before any borrowing. PD preallocation
+includes bootstrap and post-bootstrap allocation. Transfer queue time
+can include waiting for prefill.
+
+For in-graph samples, `d2h_wait_ms` measures the main stream joining Q copies,
+`gap_ms` the mailbox wait of CTA 0, `tail_merge_ms` the existing
+`h2d_ms` interval, `tp_gather_ms` the gather, `prefetch_join_ms` the exposed
+join, and `swap_ms` the final KV swap. `q_to_consumer_ms` measures Q publication
+to mailbox entry on the device clock. These intervals can overlap the existing
+preceding and tail metrics. `metadata_wait_ms`, `worker_idle_wait_ms` and
+`previous_step_wait_ms` measure existing host waits. Timing graphs contain
+additional marker kernels. Unset both directories and restart for throughput.
+
 ## Collect two runs
 
 Start from this checkout with its Python package active. Use a new directory for each server process group. Run the same benchmark to completion after each launch, then stop that server before starting the next one. Save end-to-end wall time and per-request TTFT separately.
@@ -27,7 +87,7 @@ export SGLANG_DSV4_C4_INDEX_GRAPH_MODE=in_graph
 export SGLANG_DSV4_CPU_INDEXER_THREADS=11
 ```
 
-The optional third run uses CPU scoring with each layer's own Q. Keep the CPU settings, set `SGLANG_INDEX_LAYER_AHEAD=0`, `SGLANG_DSV4_C4_INDEX_GRAPH_MODE=baseline` and use a third timing directory. Predicted queries can change Top-K, cache hits and outputs. The two primary runs measure the total change in execution path.
+The optional third run uses CPU scoring with each layer's own Q. Unset `SGLANG_DSV4_CPU_INDEXER_NUMA_NODES`, set `SGLANG_INDEX_LAYER_AHEAD=0`, `SGLANG_DSV4_C4_INDEX_GRAPH_MODE=baseline` and use a third timing directory. Predicted queries can change Top-K, cache hits and outputs. The two primary runs measure the total change in execution path.
 
 ```bash
 python benchmark/kernels/analyze_c4_timing.py /tmp/c4-gpu /tmp/c4-ingraph --tp 4 --bs 32
@@ -41,8 +101,8 @@ The sampler uses three consecutive decode forwards of the same batch and bucket 
 
 - `period_ms` measures the interval between the first and second graph completions on the main stream. It includes work between replays. Compare its mean across runs for the steady decode difference.
 - `graph_ms` brackets the second graph replay. `probe_ms` brackets the third with layer probes enabled. Check `probe_minus_graph_ms` across many samples for measurement perturbation. Adjacent steps can have different real work.
-- `gap_ms` spans the main-stream marker after submitting the current key writer to the marker immediately before the Top-K H2D copy. This measures the exposed handoff on that stream. Other streams may be busy. It includes host scheduling and any late work before submission. `first_gap_ms` isolates the first local CSA.
-- `preceding_ms` runs from the previous Top-K copy completion (or metadata readiness for the first CSA) to the current writer marker. It can include graph launches, TP AllGather, KV swap-in, model computation and waits. The trace cannot separate these operations. `prepare_gap_ms` brackets the once-per-step metadata callback on the main stream.
+- For predicted in-graph layers, `gap_ms` measures CTA 0 waiting for the mailbox inside the merge kernel. It excludes earlier dependencies such as the Q copy join. For host callbacks, it spans the main-stream marker after submitting the current key writer to the marker immediately before the Top-K H2D copy, including host scheduling and any late work before submission. `first_gap_ms` isolates the first local CPU CSA when it uses a callback.
+- `preceding_ms` runs from the previous Top-K copy completion (or metadata readiness for the first CSA) to the current writer marker. It can include graph launches, TP AllGather, KV swap-in, model computation and waits. The extra in-graph stage markers break out the gather, prefetch join and swap. `prepare_gap_ms` brackets the once-per-step metadata callback on the main stream.
 - `head_ms` and `tail_ms` cover the beginning of replay up to the metadata callback and the end of replay after the last Top-K copy. Check each rank's raw record with `probe_ms ≈ head_ms + prepare_gap_ms + sum(preceding_ms + gap_ms + h2d_ms) + tail_ms`. This identity applies before taking medians.
 - `d2h_ms` brackets Q and weight copies on the side stream after its dependency. `h2d_ms` brackets the local Top-K copy on the main stream. Both may include host submission delays. `next_stage_ms` measures the host work before scoring in the Top-K callback, including submission of the next query in fused mode.
 - `cpu_ms` covers scoring through final selection, including input preparation, `q_wait_ms`, `k_wait_ms`, native scoring calls (`score_ms`) and Top-K selection (`select_ms`). `prepare_ms` is the metadata callback's host time. CPU and device intervals overlap. Do not sum them to estimate step time.
@@ -64,7 +124,7 @@ Use the CPU launch settings above with `SGLANG_DSV4_CPU_INDEXER_AMX=1`, `SGLANG_
 
 - **P0-2** uses the historical cutoff and its output slot for a single live key when the compressed length exceeds K and K is at least two. The score mailbox keeps its original capacity for multiple writes. Check the compact row count in the analyzer. K=512 needs two historical floats for the single-key comparison. `h2d_ms` for predicted layers includes the GPU tail merge.
 - **P1-1** keeps the first local CSA's complete Index-K and scales in GPU memory. Each rank budgets one layer, approximately 33 bytes per full token for FP8 or 17 for FP4, plus page padding. Attention KV still uses HiSparse. With 21 CSAs, expect 1 host break, 2 graph segments and 20 CPU predictions (the metadata break also kicks the mailbox worker so the entire model forward runs in one graph segment). The first GPU segment spans chain launch through the first GPU Top-K, including intervening work. It is already included in `preceding_ms`. Check `first_gpu_segment_ms`, the next CSA's `gap_ms`, the new cache capacity and the steady-state period. Verify retrieval quality because the GPU scorer may rank nearly equal keys differently.
-- **P1-2** warms the next CSA's attention KV on a separate stream. Stable history beyond the hot buffer can be fetched as soon as the local CPU Top-K is published. With row sharding, each rank can prefetch its own rows (8 of 32 at TP4). The final swap uses the merged, gathered Top-K and resolves the newest slot. In a CUDA trace, look for `c4_stage_prefetch_kernel` followed by a HiSparse swap overlapping the current CSA or intervening HCA. The extra cache lookup, speculative transfers and stream join can cost more than they hide. Any exposed join falls after the merge in the following `preceding_ms` or `tail_ms`. Compare `period_ms` and clean throughput.
+- **P1-2** warms the next CSA's attention KV on a separate stream. Stable history beyond the hot buffer can be fetched as soon as the local CPU Top-K is published. With row sharding, each rank can prefetch its own rows (8 of 32 at TP4). The final swap uses the merged, gathered Top-K and resolves the newest slot. In a CUDA trace, look for `c4_stage_prefetch_kernel` followed by a HiSparse swap overlapping the current CSA or intervening HCA. The extra cache lookup, speculative transfers and stream join can cost more than they hide. The exposed join is included in the following `preceding_ms` or `tail_ms` and reported separately as `prefetch_join_ms`. Compare `period_ms` and clean throughput.
 
 Start with TP4, BS32, 32K input, fixed generated length and continuous decode. Use the same request mix and cache warmth. For prefetch, repeat at a longer context with measurable host misses. Check final Top-K and KV values against the control before comparing timings. Run the CUDA parity and prefetch tests on the target host.
 

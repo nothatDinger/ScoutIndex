@@ -5,6 +5,7 @@ import ctypes.util
 import json
 import logging
 import math
+import mmap
 import os
 import resource
 import time
@@ -674,13 +675,69 @@ def _resolve_device_accessible_ptr_fn():
     return get_device_accessible_ptr
 
 
+def _bind_index_pages(address: int, size: int, node: int) -> None:
+    """Set a policy on just this private VMA, before either CPU or CUDA faults it."""
+    lib = ctypes.CDLL("libnuma.so.1", use_errno=True)
+    bits = ctypes.sizeof(ctypes.c_ulong) * 8
+    mask = (ctypes.c_ulong * (node // bits + 1))()
+    mask[node // bits] = 1 << (node % bits)
+    # MPOL_BIND = 2. Do not change the scheduler thread's memory policy.
+    rc = lib.mbind(
+        ctypes.c_void_p(address),
+        ctypes.c_ulong(size),
+        2,
+        mask,
+        ctypes.c_ulong(len(mask) * bits),
+        0,
+    )
+    if rc:
+        err = ctypes.get_errno()
+        raise OSError(err, f"C4 Index K mbind(node={node}): {os.strerror(err)}")
+
+
+def _alloc_numa_index(shape, dtype, placement):
+    """Own a fresh CPU mapping for Index K. Avoid reusing the pinned cache."""
+    size = math.prod(shape) * dtype.itemsize
+    region = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    raw = torch.frombuffer(region, dtype=dtype)
+    try:
+        _bind_index_pages(raw.data_ptr(), size, placement.node)
+    except (AttributeError, OSError) as exc:
+        # Some containers forbid mbind. First touch still works under the
+        # default Linux memory policy, but is not a guarantee of locality.
+        logger.warning(
+            "C4 Index K: %s. Using CPU first touch only. Check numa_maps.", exc
+        )
+    previous = os.sched_getaffinity(0)
+    try:
+        os.sched_setaffinity(0, placement.cpus)
+        # torch.zero_ may use a team spanning both sockets.
+        ctypes.memset(raw.data_ptr(), 0, size)
+    finally:
+        os.sched_setaffinity(0, previous)
+    # The returned storage retains owner even through tensor views. The
+    # independent raw tensor keeps the VMA mapped through cudaHostUnregister.
+    owner = (ctypes.c_ubyte * size).from_buffer(region)
+    host = torch.frombuffer(owner, dtype=dtype).view(shape)
+    _cuda_host_register(raw)
+    cleanup = weakref.finalize(owner, _cuda_host_unregister, raw)
+    cleanup.atexit = False  # CUDA may already be shutting down
+    return host
+
+
 def alloc_mapped_host_buffer(
-    shape: tuple[int, ...], dtype: torch.dtype, target_device: str | torch.device
+    shape: tuple[int, ...],
+    dtype: torch.dtype,
+    target_device: str | torch.device,
+    *,
+    placement=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return a pinned host allocation and its non-owning accelerator view."""
     from sglang.srt.utils.cuda_vmm_utils import tensor_from_pointer
 
     device = torch.device(target_device)
+    if placement is not None and (device.type != "cuda" or _is_hip):
+        raise ValueError("Explicit C4 Index K NUMA placement requires NVIDIA CUDA")
     index = device.index
     if index is None:
         index = torch.get_device_module(device).current_device()
@@ -690,7 +747,11 @@ def alloc_mapped_host_buffer(
         ptr = host.data_ptr()
     else:
         assert device.type == "cuda"
-        host = alloc_with_pin_memory(shape, dtype, "cpu", True, None)
+        host = (
+            alloc_with_pin_memory(shape, dtype, "cpu", True, None)
+            if placement is None
+            else _alloc_numa_index(shape, dtype, placement)
+        )
         resolve = _resolve_device_accessible_ptr_fn()
         ptr = resolve(host, index) if resolve is not None else host.data_ptr()
     view = tensor_from_pointer(
@@ -701,6 +762,9 @@ def alloc_mapped_host_buffer(
         device_id=index,
         device_type=device.type,
     )
+    if placement is not None:
+        view._sglang_index_host = host
+        return host, view
     return host.zero_(), view
 
 

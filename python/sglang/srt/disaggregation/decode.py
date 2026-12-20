@@ -1818,6 +1818,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         # Then, preallocate the remaining requests if possible
         self.host_pool_blocked = False
+        stats = getattr(self.scheduler, "c4_decode_stats", None)
         for i, decode_req in enumerate(queue):
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
                 continue
@@ -1829,6 +1830,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 continue
 
             if self.req_to_metadata_buffer_idx_allocator.available_size() <= 0:
+                if stats is not None:
+                    stats.blocked["metadata"] += 1
                 break
 
             if self.scheduler.enable_lora and not self.scheduler.can_schedule_lora_req(
@@ -1846,6 +1849,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             ):
                 if not self._pre_alloc_host(decode_req):
                     self.host_pool_blocked = True
+                    if stats is not None:
+                        stats.blocked["host_staging"] += 1
                     break
                 preallocated_reqs.append(decode_req)
                 indices_to_remove.add(i)
@@ -1854,6 +1859,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 continue
 
             if self.req_to_token_pool.available_size() <= 0:
+                if stats is not None:
+                    stats.blocked["request_slots"] += 1
                 break
 
             # Reserve enough Mamba capacity for radix COW and tracking buffers
@@ -1867,6 +1874,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 break
 
             if hisparse_req_budget <= 0:
+                if stats is not None:
+                    stats.blocked["c4_hot_buffer"] += 1
                 break
 
             # Memory estimation: don't add if the projected memory cannot be met
@@ -1959,6 +1968,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 full_allocatable_tokens=full_allocatable_tokens,
                 window_allocatable_tokens=window_allocatable_tokens,
             ):
+                if stats is not None:
+                    blocks = getattr(
+                        self.token_to_kv_pool_allocator, "shared_blocks", None
+                    )
+                    reason = getattr(blocks, "last_shortfall", None)
+                    stats.blocked[reason or "kv_reservation"] += 1
                 if prefix_match is not None and prefix_match.l1_prefix_len > 0:
                     self.tree_cache.unlock(decode_req.req.lock)
                     decode_req.req.lock = None
@@ -4475,6 +4490,9 @@ class SchedulerDisaggregationDecodeMixin:
         batch_size = min(self.req_to_token_pool.size, self.max_running_requests)
 
         num_not_used_batch = batch_size - curr_batch_size
+        stats = getattr(self, "c4_decode_stats", None)
+        if stats is not None and num_not_used_batch <= 0:
+            stats.blocked["running_limit"] += 1
 
         # pop req from waiting queue
         can_run_list: List[Req] = []
@@ -4512,6 +4530,8 @@ class SchedulerDisaggregationDecodeMixin:
         move(can_run_list, self.running_reqs)
 
         set_time_batch(can_run_list, "set_forward_entry_time")
+        if stats is not None:
+            stats.admitted(can_run_list)
 
         # construct a schedule batch with those requests and mark as decode
         new_batch = ScheduleBatch.init_new(

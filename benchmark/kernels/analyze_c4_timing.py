@@ -3,7 +3,7 @@
 import argparse
 import json
 import math
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from statistics import mean, median
 
@@ -77,16 +77,40 @@ def step_metrics(rows):
     values = {}
     for metric in ("period_ms", "graph_ms", "probe_ms"):
         values[metric] = median(r[metric] for r in rows)
+    values["max_rank_period_ms"] = max(r["period_ms"] for r in rows)
     values["probe_minus_graph_ms"] = values["probe_ms"] - values["graph_ms"]
     if not rows[0].get("layers"):
         return values
     for metric in ("head_ms", "prepare_ms", "prepare_gap_ms", "tail_ms"):
         values[metric] = median(r[metric] for r in rows)
+    for metric in ("metadata_wait_ms", "worker_idle_wait_ms", "previous_step_wait_ms"):
+        if all(metric in r for r in rows):
+            values["max_rank_" + metric] = max(r[metric] for r in rows)
     for metric in LAYER_TIMES:
         totals = [sum(layer[metric] for layer in r["layers"]) for r in rows]
         values[metric] = median(totals)
         if metric in ("cpu_ms", "gap_ms"):
             values["max_rank_" + metric] = max(totals)
+    values["max_rank_service_ms"] = max(
+        sum(max(0, layer["cpu_ms"] - layer["q_wait_ms"]) for layer in r["layers"])
+        for r in rows
+    )
+    values["sum_layer_max_gap_ms"] = sum(
+        max(item["gap_ms"] for item in layers)
+        for layers in zip(*(r["layers"] for r in rows), strict=True)
+    )
+    for metric in (
+        "d2h_wait_ms",
+        "tp_gather_ms",
+        "prefetch_join_ms",
+        "swap_ms",
+        "tail_merge_ms",
+        "q_to_consumer_ms",
+    ):
+        if any(metric in layer for layer in rows[0]["layers"]):
+            values["max_rank_" + metric] = max(
+                sum(layer.get(metric, 0) for layer in r["layers"]) for r in rows
+            )
     if rows[0]["layers"][0].get("gpu_resident"):
         values["first_gpu_segment_ms"] = median(
             r["layers"][0]["gpu_segment_ms"] for r in rows
@@ -117,6 +141,11 @@ def summarize(directory, bs, tp, skip):
         print(f"Average sequence length range {min(lengths):.1f} to {max(lengths):.1f}")
     if first.get("layers"):
         layers = first["layers"]
+        for r in groups[0]:
+            if "observed_cpus" in r:
+                print(
+                    f"rank {r['rank']} pinned={r['pinned_cpus']} observed={r['observed_cpus']}"
+                )
         print(
             f"{len(layers)} CSA, {sum(lay['predicted'] for lay in layers)} predicted, "
             f"{sum(lay['staged_next'] for lay in layers)} next transfers in TopK, "
@@ -188,18 +217,100 @@ def summarize(directory, bs, tp, skip):
     return mean(s["period_ms"] for s in steps)
 
 
+def summarize_decode(directory, trim, window):
+    paths = list(directory.glob("decode-pid*.jsonl"))
+    if len(paths) != 1:
+        raise ValueError(
+            f"Expected one scheduler log in {directory}, found {len(paths)}"
+        )
+    with paths[0].open() as f:
+        records = [json.loads(line) for line in f if line.strip()]
+    steps = [r for r in records if r["event"] == "decode"]
+    if trim:
+        steps = steps[trim:-trim]
+    if not steps:
+        raise ValueError("No decode launches left after trimming")
+    bs = [r["decode_bs"] for r in steps]
+    print(
+        f"\n{directory}  {len(bs)} decode launches  peak={max(bs)}  limit={steps[0]['limit']}"
+    )
+    # Require a contiguous run, never crossing an idle gap.
+    sustained = [
+        min(bs[i : i + window])
+        for i in range(len(bs) - window + 1)
+        if not any(r["after_idle"] for r in steps[i + 1 : i + window])
+    ]
+    if sustained:
+        print(f"Best minimum BS over {window} consecutive launches: {max(sustained)}")
+    blocked = Counter()
+    for row in steps:
+        blocked.update(row["admission_stops"])
+    print("Admission stops (polls):", dict(blocked))
+    print(f"{'per launch':27} {'mean':>9} {'p50':>9} {'p95':>9}")
+    for field in (
+        "decode_bs",
+        "running_bs",
+        "waiting",
+        "prealloc",
+        "transferring",
+        "retracted",
+        "request_slots_free",
+        "metadata_free",
+        "full_free",
+        "full_live_headroom",
+        "swa_free",
+        "c4_free",
+        "host_c4_free",
+        "launch_interval_ms",
+    ):
+        samples = [r[field] for r in steps if field in r]
+        if samples:
+            print_stats(field, samples)
+    if "block_transfers" in steps[0]:
+        for field in ("block_transfers", "block_sync_ms_total"):
+            print(f"{field} delta: {steps[-1][field] - steps[0][field]:.3f}")
+    waits = defaultdict(list)
+    for record in records:
+        if record["event"] != "admit":
+            continue
+        if trim and not (
+            steps[0]["time_ns"] <= record["time_ns"] <= steps[-1]["time_ns"]
+        ):
+            continue
+        for req in record["waits"]:
+            for key, value in req.items():
+                waits[key].append(value)
+    for key, samples in waits.items():
+        print_stats(key, samples)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directories", type=Path, nargs="+")
     parser.add_argument("--tp", type=int, default=4)
     parser.add_argument("--bs", type=int, default=32)
     parser.add_argument(
+        "--decode-only",
+        action="store_true",
+        help="Read unpadded scheduler launches instead of graph samples",
+    )
+    parser.add_argument(
+        "--trim", type=int, default=0, help="Discard N decode launches at each end"
+    )
+    parser.add_argument(
+        "--window", type=int, default=64, help="Consecutive launches for sustained BS"
+    )
+    parser.add_argument(
         "--skip", type=int, default=3, help="Discard first N aligned samples per run"
     )
     args = parser.parse_args()
-    if args.tp < 1 or args.bs < 1 or args.skip < 0:
-        parser.error("--bs and --tp must be positive, --skip must be nonnegative")
+    if min(args.tp, args.bs, args.window) < 1 or min(args.skip, args.trim) < 0:
+        parser.error("Use positive sizes and nonnegative --skip and --trim")
     try:
+        if args.decode_only:
+            for directory in args.directories:
+                summarize_decode(directory, args.trim, args.window)
+            return
         times = [summarize(d, args.bs, args.tp, args.skip) for d in args.directories]
     except (KeyError, OSError, ValueError) as error:
         parser.error(str(error))

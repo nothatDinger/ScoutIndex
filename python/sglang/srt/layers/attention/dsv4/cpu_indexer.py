@@ -20,6 +20,12 @@ import torch
 
 from sglang.kernels.ops.kvcache.dsv4_index_k_cache import index_key_views
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsv4.cpu_numa import (
+    _cfs_limit,
+    _ordered_physical_cores,
+    _parse_cpulist,
+    index_placement,
+)
 from sglang.srt.layers.attention.dsv4.row_shard import RowShard
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
@@ -28,7 +34,11 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
     get_current_stream,
 )
-from sglang.srt.model_executor.runner_utils.c4_timing import current_c4_sample
+from sglang.srt.model_executor.runner_utils.c4_timing import (
+    C4Stage,
+    current_c4_sample,
+    stage_intervals,
+)
 from sglang.srt.model_executor.step_span_utils import detailed_annotations_enabled
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.nvtx_utils import (
@@ -126,42 +136,6 @@ class _QueryStage(NamedTuple):
     num_reqs: int
     out_shape: tuple[int, int]
     prediction: IndexPrediction
-
-
-def _parse_cpulist(spec: str) -> set[int]:
-    out: set[int] = set()
-    for part in spec.strip().split(","):
-        token = part.strip()
-        if not token:
-            continue
-        if "-" in token:
-            lo_s, hi_s = token.split("-", 1)
-            out.update(range(int(lo_s), int(hi_s) + 1))
-        else:
-            out.add(int(token))
-    return out
-
-
-def _ordered_physical_cores(cpus: set[int], cpu_root: Path) -> list[int]:
-    # Pick the lowest logical CPU ID in `cpus` for each unique SMT sibling group.
-    seen_groups: set[str] = set()
-    ordered: list[int] = []
-    for cpu in sorted(cpus):
-        group_key = str(cpu)
-        try:
-            raw = (
-                (cpu_root / f"cpu{cpu}" / "topology/thread_siblings_list")
-                .read_text()
-                .strip()
-            )
-            if raw:
-                group_key = raw
-        except OSError:
-            pass
-        if group_key not in seen_groups:
-            seen_groups.add(group_key)
-            ordered.append(cpu)
-    return ordered
 
 
 def _select_rank_physical_cpus(
@@ -285,6 +259,11 @@ def _resolve_worker_core_affinity(
 ) -> tuple[int, ...]:
     if not envs.SGLANG_DSV4_CPU_INDEXER_PIN_CORES.get():
         return ()
+    if envs.SGLANG_DSV4_CPU_INDEXER_NUMA_NODES.get():
+        placement = index_placement()
+        if len(placement.cpus) != num_threads:
+            raise RuntimeError("C4 NUMA thread budget changed after worker creation")
+        return placement.cpus
     return _cached_worker_core_affinity(
         int(device_index), int(num_threads), int(local_rank), int(local_ranks)
     )
@@ -317,25 +296,7 @@ def _available_cpus(*, physical_cores: bool = False) -> int:
         )
     else:
         cpus = os.cpu_count() or 1
-    # A container's CFS quota can be smaller than its affinity mask. Also
-    # account for parent limits when the worker runs in a nested cgroup v2.
-    root = Path("/sys/fs/cgroup")
-    current = root
-    try:
-        for entry in Path("/proc/self/cgroup").read_text().splitlines():
-            if entry.startswith("0::") and ".." not in Path(entry[3:]).parts:
-                current = root / entry[3:].lstrip("/")
-                break
-        while current.is_relative_to(root):
-            limit = current / "cpu.max"
-            if limit.is_file():
-                quota, period = limit.read_text().split()
-                if quota != "max":
-                    cpus = min(cpus, max(1, int(quota) // int(period)))
-            current = current.parent
-    except OSError:
-        pass
-    return cpus
+    return _cfs_limit(cpus)
 
 
 @cache
@@ -411,12 +372,16 @@ class CPUDecodeIndexer:
             and default_ahead_scoring == "target_main"
             and envs.SGLANG_INDEX_LAYER_AHEAD.get()
         )
-        self.num_threads = _scoring_threads(
-            configured,
-            _available_cpus(physical_cores=physical_cores),
-            local_ranks,
-            self.row_shard.world if self.row_shard else 1,
-        )
+        placement = index_placement() if self._time_c4 else None
+        if placement is not None:
+            self.num_threads = len(placement.cpus)
+        else:
+            self.num_threads = _scoring_threads(
+                configured,
+                _available_cpus(physical_cores=physical_cores),
+                local_ranks,
+                self.row_shard.world if self.row_shard else 1,
+            )
         self._lengths_cpu: torch.Tensor | None = None
         self._write_locs_cpu: torch.Tensor | None = None
         self._in_graph_ws: _C4MailboxWorkspace | None = None
@@ -494,9 +459,15 @@ class CPUDecodeIndexer:
             pt_eager_cpu.copy_(pt_src, non_blocking=True)
 
         if sync_device is not None:
+            if self._sample is not None:
+                wait_start = perf_counter_ns()
             torch.get_device_module(sync_device).current_stream(
                 sync_device
             ).synchronize()
+            if self._sample is not None:
+                self._sample.details["metadata_wait_ms"] = (
+                    perf_counter_ns() - wait_start
+                ) * 1e-6
 
         self.lengths = lengths_cpu.tolist()
         self._lengths_cpu = lengths_cpu
@@ -884,11 +855,16 @@ class CPUDecodeIndexer:
         slot_idx = prediction.mailbox_slot
         q, weights = prediction.operands
         main_stream = get_current_stream(out.device)
+        wait_query = prediction.d2h_done is not None or is_last_csa
+        if wait_query:
+            ws.mark_stage(slot_idx, C4Stage.QUERY_WAIT)
         if prediction.d2h_done is not None:
             main_stream.wait_event(prediction.d2h_done)
             prediction.d2h_done = None
         if is_last_csa:
             main_stream.wait_stream(_query_copy_stream(out.device))
+        if wait_query:
+            ws.mark_stage(slot_idx, C4Stage.QUERY_WAIT, end=True)
 
         shard = self._shard_for(out.size(0))
         if shard is None:
@@ -921,11 +897,15 @@ class CPUDecodeIndexer:
         )
         prediction.operands = None
         if shard is not None:
+            ws.mark_stage(slot_idx, C4Stage.GATHER)
             shard.gather_into(out, local)
+            ws.mark_stage(slot_idx, C4Stage.GATHER, end=True)
         # Join this layer only, after the final IDs are known. The side
         # stream may already be working on a different layer's LRU and KV.
         if prediction.kv_prefetch_done is not None:
+            ws.mark_stage(slot_idx, C4Stage.PREFETCH_JOIN)
             main_stream.wait_event(prediction.kv_prefetch_done)
+            ws.mark_stage(slot_idx, C4Stage.PREFETCH_JOIN, end=True)
             prediction.kv_prefetch_done = None
         if is_last_csa and get_breakable_capture_recorder() is None:
             ws.record_step_done(main_stream)
@@ -1081,6 +1061,13 @@ class CPUDecodeIndexer:
             local_rank=self._local_rank,
             local_ranks=self._local_ranks,
         )
+
+    def mark_swap(self, prediction: IndexPrediction | None, *, end=False) -> None:
+        ws = self._in_graph_ws
+        if ws is not None:
+            slot = prediction.mailbox_slot if prediction is not None else -1
+            if slot is not None:
+                ws.mark_stage(slot, C4Stage.SWAP, end=end)
 
     def mark_gpu_first_done(self) -> None:
         # Sampling is configured before graph capture. Keep the marker
@@ -1638,8 +1625,10 @@ class _C4MailboxWorkspace:
         self.prev_step_done_event: torch.cuda.Event | None = None
 
         max_dirty = max(256, global_rows * 4)
+        self.time_stages = bool(envs.SGLANG_DSV4_C4_TIMING_DIR.get())
+        words = 8 + (self.num_layers + 1) * 8 if self.time_stages else 8
         self.step_ctrl_host, self.step_ctrl_dev = alloc_mapped_host_buffer(
-            (8,), torch.int64, device
+            (words,), torch.int64, device
         )
         self.mailbox_sync_host, self.mailbox_sync_dev = alloc_mapped_host_buffer(
             (self.num_layers, 16), torch.int64, device
@@ -1739,6 +1728,16 @@ class _C4MailboxWorkspace:
             self.prev_step_done_event = torch.cuda.Event(enable_timing=False)
         self.prev_step_done_event.record(stream)
 
+    def mark_stage(self, slot: int, stage: C4Stage, *, end=False) -> None:
+        # Capture the markers only in diagnostic graphs. The kernel itself
+        # checks sample_active during replay. No host callbacks or stream sync.
+        if self.time_stages:
+            from sglang.kernels.ops.attention.dsv4.c4_tail_merge import (
+                c4_record_step_timer,
+            )
+
+            c4_record_step_timer(self.step_ctrl_dev, stage.offset(slot, end))
+
     def prepare_step(
         self,
         *,
@@ -1750,9 +1749,20 @@ class _C4MailboxWorkspace:
         num_reqs: int,
         sample_active: bool,
     ) -> _MailboxStep:
+        if sample_active:
+            wait_start = perf_counter_ns()
         self.worker.wait_idle()
+        if sample_active:
+            idle_done = perf_counter_ns()
         if self.prev_step_done_event is not None:
             self.prev_step_done_event.synchronize()
+        if sample_active:
+            self.worker_idle_wait_ms = (idle_done - wait_start) * 1e-6
+            self.previous_step_wait_ms = (
+                (perf_counter_ns() - idle_done) * 1e-6
+                if self.prev_step_done_event is not None
+                else 0.0
+            )
 
         valid_limit = min(int(num_reqs), int(row_slice.stop))
         has_scored = bool(
@@ -1777,6 +1787,7 @@ class _C4MailboxWorkspace:
         step_seq = int(self.worker.allocate_step_seq())
         if sample_active:
             self.mailbox_sync_host[:, 12] = 0
+            self.step_ctrl_host[4:].zero_()
         self.step_ctrl_host[0] = step_seq
         self.step_ctrl_host[1] = 1 if sample_active else 0
         self.step_ctrl_host[2] = 1 if has_scored else 0
@@ -1889,9 +1900,18 @@ class _C4MailboxWorkspace:
         probe_end_event: torch.cuda.Event,
         *,
         gpu_first=None,
-    ) -> tuple[list[dict[str, Any]], float]:
+    ) -> tuple[list[dict[str, Any]], float, dict[str, Any]]:
         self.worker.wait_step(step_seq)
         host_stats = self.plan.layer_stats()
+        timers = self.step_ctrl_host.tolist() if self.time_stages else None
+        details = dict(
+            worker_idle_wait_ms=self.worker_idle_wait_ms,
+            previous_step_wait_ms=self.previous_step_wait_ms,
+            pinned_cpus=getattr(self, "_last_pin_cores", ()),
+            observed_cpus=self.worker.observed_cpus(),
+        )
+        if timers and gpu_first is None:
+            details["first_cpu_stages"] = stage_intervals(timers, -1)
         compact_rows = int(self.dirty_meta_host[:, 3].sum().item())
         mask64 = (1 << 64) - 1
         l0_copied_ns = int(self.step_ctrl_host[4].item()) & mask64
@@ -1919,6 +1939,7 @@ class _C4MailboxWorkspace:
                     gap_ms=0.0,
                     next_stage_ms=0.0,
                     submit_ns=None,
+                    **(stage_intervals(timers, -1) if timers else {}),
                 )
             )
         for p in range(self.num_layers):
@@ -1951,6 +1972,14 @@ class _C4MailboxWorkspace:
                 else 0.0
             )
             entry = dict(host_stats[p])
+            if timers:
+                entry.update(stage_intervals(timers, p))
+                entry["q_to_consumer_ms"] = (
+                    (wait_enter_ns - q_end_ns) * 1e-6
+                    if has_rows and 0 < q_end_ns <= wait_enter_ns
+                    else 0.0
+                )
+                entry["tail_merge_ms"] = h2d_ms
             entry.update(
                 predicted=True,
                 staged_next=(p < self.num_layers - 1),
@@ -1972,7 +2001,7 @@ class _C4MailboxWorkspace:
             else 0.0
         )
         tail_ms = max(0.0, total_after_l0_ms - seg2_csa_ms)
-        return out_layers, tail_ms
+        return out_layers, tail_ms, details
 
 
 def _get_mailbox_workspace(

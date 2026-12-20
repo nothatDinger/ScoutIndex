@@ -2007,6 +2007,19 @@ class TestSWAPoolFloor(CustomTestCase):
         )
         return DSV4PoolConfigurator(runner)
 
+    def test_scout_pd_swa_explicit_ratio_floor(self):
+        from sglang.srt.environ import envs
+
+        cfg = self._scout_config(
+            mode="shared", role="decode", requests=192, extra_slots=64
+        )
+        policy = cfg.hisparse_policy
+        with envs.SGLANG_SWA_EVICTION_INTERVAL.override(128):
+            for ratio, expected in [(None, 147), (0.01, 147), (0.1, 556)]:
+                cfg.operator_swa_ratio = ratio
+                _, plan = policy._plan(cfg, 115, 2**40)
+                self.assertEqual(plan.hisparse_blocks, (33, expected, 127))
+
     def test_scout_request_sizing_and_token_clamp(self):
         cfg = self._scout_config(prefill_requests=2, host_to_device_ratio=77)
         plan = cfg.calculate_pool_sizes(2**30, 256)

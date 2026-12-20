@@ -2231,6 +2231,8 @@ class Envs:
     # phase relative to four-token writes and page boundaries.
     SGLANG_DSV4_C4_TIMING_DIR = EnvStr(None)
     SGLANG_DSV4_C4_TIMING_EVERY = EnvInt(37)
+    # Optional scheduler-only log, independent of graph sampling and padding.
+    SGLANG_DSV4_C4_DECODE_STATS_DIR = EnvStr(None)
     # OpenMP threads per rank for HiSparse C4 decode scoring. Zero divides the
     # available CPU budget among this node's model workers.
     SGLANG_DSV4_CPU_INDEXER_THREADS = EnvInt(0)
@@ -2243,6 +2245,9 @@ class Envs:
     # Pin per-rank C4 mailbox OpenMP worker threads to disjoint physical cores
     # on the GPU's local NUMA node when enough physical cores are available.
     SGLANG_DSV4_CPU_INDEXER_PIN_CORES = EnvBool(True)
+    # Linux CUDA DSV4 decode. One node per local rank, e.g. "0,0,1,1".
+    # Empty keeps the existing GPU-local placement and pinned allocator.
+    SGLANG_DSV4_CPU_INDEXER_NUMA_NODES = EnvStr(None)
     # Split eager CUDA prefill query rows across attention-TP workers when
     # the Flash C4 index cache lives in host memory.
     SGLANG_DSV4_HISPARSE_PREFILL_TP_SHARD = EnvBool(True)
