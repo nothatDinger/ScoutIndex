@@ -322,12 +322,15 @@ class HiSparsePolicy:
                 "HBM/token limits. Check target_context_len and --max-total-tokens."
             )
         cost, config = self._plan(cfg, low, limit)
-        logger.info(
-            "HiSparse SWA operator_ratio=%s request_count=%d reserved_tokens=%d",
-            cfg.operator_swa_ratio,
-            low,
-            self._swa(cfg, low, min(limit, (ceil_align(self.context, p) + p) * low)),
-        )
+        if cfg.disaggregation_mode != "prefill":
+            logger.info(
+                "HiSparse SWA operator_ratio=%s request_count=%d reserved_tokens=%d",
+                cfg.operator_swa_ratio,
+                low,
+                self._swa(
+                    cfg, low, min(limit, (ceil_align(self.context, p) + p) * low)
+                ),
+            )
         logger.info(
             "HiSparse sizing target_requests=%d max_running_requests=%d "
             "target=%d min_context=%d live_tokens=%d HBM=%d/%d "

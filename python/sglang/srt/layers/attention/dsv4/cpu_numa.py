@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsv4.decode_config import index_numa_nodes
 
 logger = logging.getLogger(__name__)
 
@@ -94,7 +95,7 @@ def _plan_placement(nodes, rank, threads, allowed, node_cpus, cpu_root, quota):
 
 
 def index_placement() -> IndexPlacement | None:
-    spec = envs.SGLANG_DSV4_CPU_INDEXER_NUMA_NODES.get()
+    spec = index_numa_nodes()
     if not spec:
         return None
     import torch

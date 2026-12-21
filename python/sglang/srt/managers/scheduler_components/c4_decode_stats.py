@@ -6,8 +6,21 @@ import time
 from collections import Counter
 from pathlib import Path
 
+from sglang.srt.layers.attention.dsv4.decode_config import c4_decode_stats_dir
+from sglang.srt.runtime_context import get_parallel
+
 
 class C4DecodeStats:
+    @classmethod
+    def maybe_create(cls):
+        directory = c4_decode_stats_dir()
+        if not directory:
+            return None
+        parallel = get_parallel()
+        if parallel.attn_tp_rank or parallel.attn_cp_rank or parallel.pp_rank:
+            return None
+        return cls(directory)
+
     def __init__(self, directory):
         path = Path(directory) / f"decode-pid{os.getpid()}.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)

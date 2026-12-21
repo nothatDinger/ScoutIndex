@@ -1,16 +1,43 @@
 import json
 import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
+from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsv4.decode_config import c4_timing_dir
 from sglang.srt.managers.scheduler_components.c4_decode_stats import C4DecodeStats
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
 class TestC4DecodeStats(unittest.TestCase):
+    def test_pd_prefill_does_not_create_decode_logs(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            get_context().override_server_args(disaggregation_mode="prefill"),
+            get_parallel().override(attn_tp_rank=0, attn_cp_rank=0, pp_rank=0),
+            envs.SGLANG_DSV4_C4_TIMING_DIR.override(f"{tmp}/layers"),
+            envs.SGLANG_DSV4_C4_DECODE_STATS_DIR.override(f"{tmp}/stats"),
+        ):
+            self.assertIsNone(c4_timing_dir())
+            self.assertIsNone(C4DecodeStats.maybe_create())
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+            get_context().override("test", disaggregation_mode="decode")
+            self.assertEqual(c4_timing_dir(), f"{tmp}/layers")
+            self.assertEqual(
+                C4DecodeStats.maybe_create().path.parent, Path(tmp, "stats")
+            )
+            with envs.SGLANG_DSV4_C4_DECODE_STATS_DIR.override(None):
+                self.assertEqual(
+                    C4DecodeStats.maybe_create().path.parent, Path(tmp, "layers")
+                )
+                get_context().override("test", disaggregation_mode="prefill")
+                self.assertIsNone(C4DecodeStats.maybe_create())
+
     def test_launch_counts_the_batch_sent_and_clears_pressure(self):
         with tempfile.TemporaryDirectory() as tmp:
             stats = C4DecodeStats(tmp)

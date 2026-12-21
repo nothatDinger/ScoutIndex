@@ -593,14 +593,19 @@ def handle_cache_compatibility(server_args: Any) -> None:
                 "both build a decode host pool."
             )
 
-    # A family default (e.g. DeepSeek V4's 0.1) is already visible through
-    # cfg. Only raw operator input should override the request-based SWA cap.
     if cfg._swa_full_tokens_ratio_explicitly_set is None:
+        # Preserve PD prefill's existing sizing, including the model's ratio
+        # (e.g. DeepSeek V4's 0.1). Decode and standalone servers only apply
+        # a ratio floor to request-based sizing when supplied by the operator.
+        ratio = (
+            cfg.swa_full_tokens_ratio
+            if cfg.disaggregation_mode == "prefill"
+            else server_args.swa_full_tokens_ratio
+        )
         declare_resolution(
             server_args,
             "_handle_cache_compatibility",
-            _swa_full_tokens_ratio_explicitly_set=server_args.swa_full_tokens_ratio
-            is not None,
+            _swa_full_tokens_ratio_explicitly_set=ratio is not None,
         )
     if cfg._max_running_requests_explicitly_set is None:
         # The record, not the view: a model's default (DeepSeek-V4's) is declared earlier.

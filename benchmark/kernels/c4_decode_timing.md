@@ -2,6 +2,19 @@
 
 Use a single NVIDIA CUDA node with one TP group, graph replay, HiSparse and ordinary single-token decode. The examples use DeepSeek-V4-Flash, TP4 and 32 active requests. The switches only select the measurement and index schedule. Keep the model, runtime flags, HiSparse configuration, prompts, request concurrency, generation length and CPU placement fixed across launches. Check that the GPU-resident index fits and both runs actually maintain the requested batch size.
 
+## Separate prefill and decode settings
+
+In a PD deployment, use `launch_scoutindex_p0.sh` and the environment
+examples below only for the decode process. Keep the original prefill
+command, cache settings and process affinity. Scope generic switches such
+as `SGLANG_AUTO_NUMA_BIND` to the decode process.
+
+With `--disaggregation-mode prefill`, the SWA planner keeps the original
+model-provided ratio and honors explicit overrides. The worker ignores
+the C4 NUMA node map, scheduler log directory and layer timing directory
+even if it inherits them from the environment. Standalone servers retain
+the same decode options as PD decode workers.
+
 ## Place CPU scoring and Index K on two sockets
 
 On a Linux CUDA decode server, select one NUMA node per local model rank.

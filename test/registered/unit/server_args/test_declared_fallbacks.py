@@ -100,18 +100,30 @@ class TestAPassDecidingStillSeesUnset(CustomTestCase):
 
     def test_model_swa_ratio_keeps_request_based_sizing(self):
         from sglang.srt.arg_groups.kv_cache_hook import handle_cache_compatibility
+        from sglang.srt.model_executor.pool_configurator import (
+            _operator_swa_full_tokens_ratio,
+        )
 
-        for raw in (None, 0.1, 0.25):
-            with self.subTest(raw=raw):
-                args = _resolved(swa_full_tokens_ratio=raw)
-                if raw is None:
-                    declare_resolution(args, "deepseek_v4", swa_full_tokens_ratio=0.1)
-                handle_cache_compatibility(args)
-                cfg = resolving_view(args)
-                self.assertIs(
-                    cfg._swa_full_tokens_ratio_explicitly_set, raw is not None
-                )
-                self.assertEqual(cfg.swa_full_tokens_ratio, 0.1 if raw is None else raw)
+        self.addCleanup(reset_context)
+        for role in ("prefill", "decode", "null"):
+            for raw in (None, 0.1, 0.25):
+                with self.subTest(role=role, raw=raw):
+                    reset_context()
+                    args = _resolved(
+                        disaggregation_mode=role, swa_full_tokens_ratio=raw
+                    )
+                    if raw is None:
+                        declare_resolution(
+                            args, "deepseek_v4", swa_full_tokens_ratio=0.1
+                        )
+                    handle_cache_compatibility(args)
+                    publish(args, role="test")
+                    effective = 0.1 if raw is None else raw
+                    self.assertEqual(get_schedule().swa_full_tokens_ratio, effective)
+                    self.assertEqual(
+                        _operator_swa_full_tokens_ratio(),
+                        effective if role == "prefill" else raw,
+                    )
 
     def test_a_family_that_tests_is_none_still_fires(self):
         server_args = _resolved()

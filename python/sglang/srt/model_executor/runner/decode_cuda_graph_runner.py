@@ -49,6 +49,7 @@ from sglang.srt.layers.attention.base_attn_backend import (
     SharedReadEnds,
 )
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
+from sglang.srt.layers.attention.dsv4.decode_config import c4_timing_dir
 from sglang.srt.layers.attention.graph_variants import (
     DSV41_EARLY_VERIFY_VARIANTS,
     AttentionGraphVariants,
@@ -544,7 +545,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
         # Select device capabilities before allocating static inputs.
         self.backend = resolve_decode_backend(self)
-        timing_dir = envs.SGLANG_DSV4_C4_TIMING_DIR.get()
+        timing_dir = c4_timing_dir()
         if (
             timing_dir
             and self.device_module is torch.cuda

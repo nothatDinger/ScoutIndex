@@ -655,10 +655,11 @@ class DeepSeekV4IndexerPool(KVCache):
         )
 
         placement = None
-        if self.offload_to_cpu and envs.SGLANG_DSV4_CPU_INDEXER_NUMA_NODES.get():
+        if self.offload_to_cpu:
             from sglang.srt.layers.attention.dsv4.cpu_numa import index_placement
 
             placement = index_placement()
+        if placement is not None:
             logger.info(
                 "C4 Index K host NUMA node=%d layers=%d bytes=%d gpu_prefix=%d",
                 placement.node,

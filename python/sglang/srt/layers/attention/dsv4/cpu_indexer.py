@@ -26,6 +26,7 @@ from sglang.srt.layers.attention.dsv4.cpu_numa import (
     _parse_cpulist,
     index_placement,
 )
+from sglang.srt.layers.attention.dsv4.decode_config import c4_timing_dir
 from sglang.srt.layers.attention.dsv4.row_shard import RowShard
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
@@ -259,8 +260,8 @@ def _resolve_worker_core_affinity(
 ) -> tuple[int, ...]:
     if not envs.SGLANG_DSV4_CPU_INDEXER_PIN_CORES.get():
         return ()
-    if envs.SGLANG_DSV4_CPU_INDEXER_NUMA_NODES.get():
-        placement = index_placement()
+    placement = index_placement()
+    if placement is not None:
         if len(placement.cpus) != num_threads:
             raise RuntimeError("C4 NUMA thread budget changed after worker creation")
         return placement.cpus
@@ -1072,7 +1073,7 @@ class CPUDecodeIndexer:
     def mark_gpu_first_done(self) -> None:
         # Sampling is configured before graph capture. Keep the marker
         # out of throughput-only replays.
-        if not envs.SGLANG_DSV4_C4_TIMING_DIR.get():
+        if not c4_timing_dir():
             return
         from sglang.kernels.ops.attention.dsv4.c4_tail_merge import c4_record_step_timer
 
@@ -1625,7 +1626,7 @@ class _C4MailboxWorkspace:
         self.prev_step_done_event: torch.cuda.Event | None = None
 
         max_dirty = max(256, global_rows * 4)
-        self.time_stages = bool(envs.SGLANG_DSV4_C4_TIMING_DIR.get())
+        self.time_stages = bool(c4_timing_dir())
         words = 8 + (self.num_layers + 1) * 8 if self.time_stages else 8
         self.step_ctrl_host, self.step_ctrl_dev = alloc_mapped_host_buffer(
             (words,), torch.int64, device

@@ -536,7 +536,6 @@ class Scheduler(
     resolve_forward_inputs = staticmethod(resolve_forward_inputs)
     # Class-level defaults so stub schedulers built via __new__ skip the log.
     log_schedule_decisions: bool = False
-    c4_decode_stats = None
     _last_empty_schedule_decision: Optional[Tuple[int, ...]] = None
 
     def __init__(
@@ -1445,22 +1444,6 @@ class Scheduler(
         self.enable_continuous_input_polling = False
         self.enable_skip_finishing_decode = False
         self.forward_ct = 0
-        self.c4_decode_stats = None
-        stats_dir = (
-            envs.SGLANG_DSV4_C4_DECODE_STATS_DIR.get()
-            or envs.SGLANG_DSV4_C4_TIMING_DIR.get()
-        )
-        if (
-            stats_dir
-            and get_parallel().attn_tp_rank == 0
-            and get_parallel().attn_cp_rank == 0
-            and get_parallel().pp_rank == 0
-        ):
-            from sglang.srt.managers.scheduler_components.c4_decode_stats import (
-                C4DecodeStats,
-            )
-
-            self.c4_decode_stats = C4DecodeStats(stats_dir)
         self.return_health_check_ipcs: Deque[Optional[str]] = deque()
         self.flush_wrapper = SchedulerFlushWrapper(
             flush_cache=self.flush_cache,
@@ -1682,6 +1665,10 @@ class Scheduler(
         configure_gc_logging("Scheduler")
 
     def init_disaggregation(self):
+        from sglang.srt.managers.scheduler_components.c4_decode_stats import (
+            C4DecodeStats,
+        )
+
         self.mm_receiver = None
         self.disagg_prefill_bootstrap_queue = None
         self.disagg_prefill_transfer_queue = IndexedReqList(
@@ -1691,6 +1678,8 @@ class Scheduler(
         self.disagg_decode_transfer_queue = None
 
         self.disaggregation_mode = DisaggregationMode(get_disagg().disaggregation_mode)
+        # A runtime PD role switch also re-enters this method.
+        self.c4_decode_stats = C4DecodeStats.maybe_create()
         self.transfer_backend = TransferBackend(
             get_disagg().disaggregation_transfer_backend
         )
@@ -5280,8 +5269,10 @@ class Scheduler(
         batch.launch_ts = time.monotonic()
         batch.after_idle_gap = self._sched_idled
         self._sched_idled = False
-        if self.c4_decode_stats is not None and batch.forward_mode.is_decode():
-            self.c4_decode_stats.launch(self, batch)
+        # Prefill-only schedulers can use this hook without a decode component.
+        stats = getattr(self, "c4_decode_stats", None)
+        if stats is not None and batch.forward_mode.is_decode():
+            stats.launch(self, batch)
 
         # Accumulate the prefill-token counter used for HRRN and shortest-prefill-first
         # aging, and for UniBoost's arrival under tp or pp > 1.

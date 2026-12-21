@@ -2,6 +2,16 @@
 # DSV4-Flash / TP4 Mooncake decode. Set MODEL_PATH and append site-specific flags.
 set -euo pipefail
 : "${MODEL_PATH:?Set MODEL_PATH to the DeepSeek-V4-Flash checkpoint}"
+# Reject conflicting role overrides before exporting decode settings or creating logs.
+previous=
+for arg in "$@"; do
+    if [[ $previous == --disaggregation-mode && $arg != decode ]] ||
+       [[ $arg == --disaggregation-mode=* && $arg != --disaggregation-mode=decode ]]; then
+        echo "This launcher is for PD decode only. Use your existing prefill command for PD prefill." >&2
+        exit 2
+    fi
+    previous=$arg
+done
 export CUDA_VISIBLE_DEVICES="${DECODE_GPUS:-4,5,6,7}"
 export SGLANG_DISABLE_DSV4_C4_INDEX_OFFLOAD=0
 export SGLANG_INDEX_LAYER_AHEAD=1

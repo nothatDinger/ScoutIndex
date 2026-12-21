@@ -149,6 +149,49 @@ class TestC4CPUIndexer(unittest.TestCase):
                 cpu_indexer._resolve_worker_core_affinity(0, 2, 0, 1), (4, 5)
             )
 
+    def test_pd_prefill_ignores_inherited_decode_placement(self):
+        from sglang.srt.layers.attention.dsv4 import cpu_indexer, cpu_numa
+        from sglang.srt.runtime_context import get_context
+
+        host = torch.empty(320, 132, dtype=torch.uint8)
+        with (
+            get_context().override_server_args(disaggregation_mode="prefill"),
+            envs.SGLANG_DSV4_CPU_INDEXER_NUMA_NODES.override("0,0,1,1"),
+            envs.SGLANG_DSV4_CPU_INDEXER_PIN_CORES.override(True),
+            envs.SGLANG_DSV4_CPU_INDEXER_THREADS.override(1),
+            envs.SGLANG_INDEX_LAYER_AHEAD.override(False),
+            envs.SGLANG_DSV4_C4_TIMING_DIR.override("/unused"),
+            patch.object(cpu_numa, "_placement") as resolve,
+            patch.object(
+                cpu_indexer, "_cached_worker_core_affinity", return_value=(7,)
+            ),
+            patch(
+                "sglang.srt.mem_cache.pool_host.common.alloc_mapped_host_buffer",
+                return_value=(host, host.view_as(host)),
+            ) as allocate,
+        ):
+            # An existing prefill host pool must retain its original allocator,
+            # even when the inherited decode map cannot be used by this rank.
+            DeepSeekV4IndexerPool(
+                256,
+                64,
+                torch.uint8,
+                128,
+                1,
+                "cuda",
+                False,
+                use_fp4_indexer=False,
+                offload_to_cpu=True,
+            )
+            self.assertNotIn("placement", allocate.call_args.kwargs)
+            indexer = CPUDecodeIndexer(64)
+            self.assertEqual(indexer.num_threads, 1)
+            self.assertEqual(
+                cpu_indexer._resolve_worker_core_affinity(0, 1, 0, 1), (7,)
+            )
+            indexer.mark_gpu_first_done()
+            resolve.assert_not_called()
+
     @unittest.skipUnless(hasattr(os, "sched_getaffinity"), "Linux affinity")
     def test_numa_mapping_first_touch_and_registration_lifetime(self):
         from sglang.srt.layers.attention.dsv4.cpu_numa import IndexPlacement
