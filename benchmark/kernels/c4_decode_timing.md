@@ -213,6 +213,9 @@ Check the analyzer's batched row count and AVX-512 row count against all scored 
 
 ## Stage G experiments for the FP8 mailbox
 
+The [Stage G guide in Chinese](scoutindex_p1_g.md) covers the P0 and P1
+comparison, optional per-layer traces and how to interpret the results.
+
 For isolated Decode, keep the first CSA on GPU, use the fake disaggregation
 backend and send requests with `--fake-prefill`. Leave the Prefill server
 unchanged. All five switches default to zero. The PD prefill role ignores
