@@ -2227,6 +2227,12 @@ class Envs:
     SGLANG_DSV4_C4_COMPACT_TAIL = EnvBool(False)
     SGLANG_DSV4_C4_FIRST_CSA_GPU = EnvBool(False)
     SGLANG_DSV4_C4_KV_PREFETCH = EnvBool(False)
+    # Independent ScoutIndex decode experiments. Capture again when changing.
+    SGLANG_DSV4_C4_LOCAL_PREDICTION = EnvBool(False)
+    SGLANG_DSV4_C4_MODEL_TIMING = EnvBool(False)
+    SGLANG_DSV4_CPU_INDEXER_SHORT_LUT = EnvBool(False)
+    SGLANG_DSV4_CPU_INDEXER_PIPELINE = EnvBool(False)
+    SGLANG_DSV4_CPU_INDEXER_FUSED_QUERY = EnvBool(False)
     # Opt-in decode graph and C4 handoff measurements. Vary the sampling
     # phase relative to four-token writes and page boundaries.
     SGLANG_DSV4_C4_TIMING_DIR = EnvStr(None)

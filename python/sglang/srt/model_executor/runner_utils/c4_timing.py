@@ -39,6 +39,69 @@ def stage_intervals(timers, slot):
     return result
 
 
+class ModelMark(IntEnum):
+    START = 0
+    ATTENTION = 1
+    AFTER_ATTENTION = 2
+    MLP = 3
+    AFTER_MLP = 4
+    END = 5
+    PREDICT = 6
+    AFTER_PREDICT = 7
+    COMPRESS = 8
+    AFTER_COMPRESS = 9
+
+
+class C4ModelTiming:
+    """Main stream intervals. Prediction and index compression nest in attention.
+
+    Use a separate mapped buffer so layers before the first CSA are observable.
+    Graph nodes are present on *every* replay in this diagnostic mode.
+    """
+
+    def __init__(self, num_layers, device):
+        from sglang.srt.mem_cache.pool_host.common import alloc_mapped_host_buffer
+
+        self.host, self.device = alloc_mapped_host_buffer(
+            (8 + num_layers * len(ModelMark),), torch.int64, device
+        )
+        self.host.zero_()
+        self.ratios = {}
+
+    def begin(self, sample):
+        if sample is not None:
+            self.host.zero_()
+            sample.model_reader = self.report
+        self.host[1] = int(sample is not None)
+
+    def mark(self, layer, event):
+        from sglang.kernels.ops.attention.dsv4.c4_tail_merge import c4_record_step_timer
+
+        c4_record_step_timer(self.device, 8 + layer * len(ModelMark) + int(event))
+
+    def report(self):
+        # Only called once probe_end.query() succeeds. Missing optional events
+        # (last CSA, or no compressor) should not count as observed zeroes.
+        stamps = self.host[8:].view(-1, len(ModelMark)).tolist()
+        layers = []
+        for layer, ratio in sorted(self.ratios.items()):
+            ts = stamps[layer]
+            row = {"layer": layer, "ratio": ratio}
+            for name, start, end in (
+                ("attn_prepare_ms", ModelMark.START, ModelMark.ATTENTION),
+                ("attention_ms", ModelMark.ATTENTION, ModelMark.AFTER_ATTENTION),
+                ("mlp_prepare_ms", ModelMark.AFTER_ATTENTION, ModelMark.MLP),
+                ("mlp_ms", ModelMark.MLP, ModelMark.AFTER_MLP),
+                ("mlp_finish_ms", ModelMark.AFTER_MLP, ModelMark.END),
+                ("predict_ms", ModelMark.PREDICT, ModelMark.AFTER_PREDICT),
+                ("index_compress_ms", ModelMark.COMPRESS, ModelMark.AFTER_COMPRESS),
+            ):
+                if 0 < ts[start] <= ts[end]:
+                    row[name] = (ts[end] - ts[start]) * 1e-6
+            layers.append(row)
+        return layers
+
+
 def _event():
     return torch.cuda.Event(enable_timing=True)
 
@@ -131,6 +194,7 @@ class C4Timing:
         self.details = {}
         self.prepare_ms = None
         self.in_graph_reader = None
+        self.model_reader = None
         token = current_c4_sample.set(self)
         probe_time_ns = time.monotonic_ns()
         try:
@@ -189,6 +253,9 @@ class C4Timing:
                 tail_ms=tail_ms,
                 layers=layers,
             )
+        if self.model_reader is not None:
+            record["model_layers"] = self.model_reader()
+            self.model_reader = None
         with self.path.open("a", encoding="utf-8") as output:
             output.write(json.dumps(record) + "\n")
         self.pending = None

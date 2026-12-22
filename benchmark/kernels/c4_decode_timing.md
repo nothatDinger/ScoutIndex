@@ -210,3 +210,37 @@ Batching groups ready rows into one native call, distributing 16-key tiles acros
 AVX-512 selection uses FP32 scores and writes indices in ascending logical position. As with PyTorch CPU largest Top-K, NaNs rank above positive infinity. When only some equal scores or NaNs fit, the earliest positions win. This keeps ties on the vector path. Both index order and membership at a tied cutoff can differ from `torch.topk(sorted=False)`. Check model accuracy and HiSparse cache behavior on representative prompts. On CPUs without the required instructions the server uses PyTorch selection.
 
 Check the analyzer's batched row count and AVX-512 row count against all scored rows. Batching adds no graph breaks. Compare `score_ms` and `select_ms` together, then check `cpu_ms`, `gap_ms` and `period_ms` for the effect on decode. Repeat with sampling disabled to measure end-to-end throughput.
+
+## Stage G experiments for the FP8 mailbox
+
+For isolated Decode, keep the first CSA on GPU, use the fake disaggregation
+backend and send requests with `--fake-prefill`. Leave the Prefill server
+unchanged. All five switches default to zero. The PD prefill role ignores
+them. Restart Decode after each change to rebuild the captured graphs.
+
+| Variable | Effect when set to 1 |
+| --- | --- |
+| `SGLANG_DSV4_CPU_INDEXER_SHORT_LUT` | Use two vector lookups and restore the sign for a sign-symmetric FP8 table. |
+| `SGLANG_DSV4_CPU_INDEXER_PIPELINE` | Alternate two unpack buffers on contiguous K tiles and configure AMX once per worker range. |
+| `SGLANG_DSV4_CPU_INDEXER_FUSED_QUERY` | Pack FP8 Q directly into BF16 and unpack weights in the scoring team. |
+| `SGLANG_DSV4_C4_LOCAL_PREDICTION` | Project the next replicated CSA query on the rank's own rows. Preserve global compressor input and TP gather. |
+| `SGLANG_DSV4_C4_MODEL_TIMING` | Add main-stream model probes to a layer trace when `SGLANG_DSV4_C4_TIMING_DIR` is set. |
+
+The CPU switches target FP8 E4M3FN, batched AMX and in-graph mailboxes.
+The general scorer still handles overlapping writes. Check actual
+`short_lut`, `pipelined`, `fused_query` counts and `projection_rows` in
+`analyze_c4_timing.py`. At TP4 a 288-row graph should project 72 rows per
+rank with local prediction. Compare quality on representative data before
+rollout because a different GEMM row count can affect rounding.
+
+Use `max_rank_service_ms` for CPU comparisons. Fused query moves work
+from before the scoring timer into it. `score_ms` is the median of TP
+rank totals, while `max_rank_score_ms` reports the slowest. Both are
+reduced per step before calculating percentiles.
+
+The optional model trace records layer IDs, compression ratios, attention,
+MLP and surrounding boundary intervals in `model_layers`. Boundaries include
+normalization and communication. Prediction and index compression are
+nested inside CSA attention. The marker kernels run on every replay even
+when they skip timestamp writes. Disable model and layer timing for final
+scheduler throughput and step comparisons.

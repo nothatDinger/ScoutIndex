@@ -63,6 +63,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     is_in_tc_piecewise_cuda_graph,
 )
+from sglang.srt.model_executor.runner_utils.c4_timing import ModelMark
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -550,6 +551,17 @@ def _is_eager_c4_extend(batch: ForwardBatch, metadata: PagedIndexerMetadata) -> 
     )
 
 
+def _replicated_prediction(target) -> bool:
+    # Avoid slicing an input to a collective or a different model's predictor.
+    idx = target.indexer
+    if not isinstance(idx, C4Indexer) or idx.use_fp4_indexer:
+        return False
+    q_a = target.wqkv_a if target.fuse_wqa_wkv else target.wq_a
+    return all(
+        isinstance(m, ReplicatedLinear) for m in (q_a, idx.wq_b, idx.weights_proj)
+    )
+
+
 def _collect_predicted_csa_chain(
     first_indexer: Any,
 ) -> tuple[tuple[int, float, bool], ...]:
@@ -892,9 +904,14 @@ class C4IndexerBackendMixin:
                 q_lora_quant=q_lora_quant,
             )
 
-        query_rows = (
-            q_indexer[0].shape[0] if c4_indexer.use_fp4_indexer else q_indexer.shape[0]
-        )
+        if prediction is not None and prediction.global_rows is not None:
+            query_rows = prediction.global_rows
+        else:
+            query_rows = (
+                q_indexer[0].shape[0]
+                if c4_indexer.use_fp4_indexer
+                else q_indexer.shape[0]
+            )
         c4_sparse_page_indices = _match_indexer_rows(
             core_metadata.c4_sparse_page_indices, query_rows, value=-1
         )
@@ -970,6 +987,7 @@ class C4IndexerBackendMixin:
                         fp8_dtype=FP8_DTYPE,
                         preshuffle=preshuffle,
                     )
+                timers = cpu_indexer.model_timers
                 in_graph_stage0 = None
                 prefetch_next = (
                     target is not None
@@ -978,7 +996,27 @@ class C4IndexerBackendMixin:
                     is not None
                 )
                 if target is not None and graph_mode == "in_graph":
-                    pred_q, pred_weights = target.predict_index_query(x, positions)
+                    # The previous CSA's input is replicated across attention TP.
+                    # Only the next query is local. The writer, L0 and raw IDs
+                    # must keep the global shape, including graph padding.
+                    rows = cpu_indexer.local_prediction_slice(raw_indices.size(0))
+                    if rows is not None and (
+                        not hisparse_decode
+                        or x.shape[0] != raw_indices.size(0)
+                        or positions.shape[0] != raw_indices.size(0)
+                        or not _replicated_prediction(target)
+                    ):
+                        rows = None
+                    if timers is not None:
+                        timers.mark(c4_indexer.layer_id, ModelMark.PREDICT)
+                    if rows is None:
+                        pred_q, pred_weights = target.predict_index_query(x, positions)
+                    else:
+                        pred_q, pred_weights = target.predict_index_query(
+                            x[rows], positions[rows]
+                        )
+                    if timers is not None:
+                        timers.mark(c4_indexer.layer_id, ModelMark.AFTER_PREDICT)
                     in_graph_stage0 = cpu_indexer.predict_in_graph(
                         forward_batch,
                         target.layer_id,
@@ -993,6 +1031,7 @@ class C4IndexerBackendMixin:
                         if prediction is None
                         else prediction.mailbox_slot + 1,
                         stage_in_graph=gpu_first or prediction is not None,
+                        local_projection=rows is not None,
                     )
                     if prefetch_next and in_graph_stage0 is None:
                         cpu_indexer.prefetch_next_csa(
@@ -1001,12 +1040,16 @@ class C4IndexerBackendMixin:
                             indexer_metadata.compressed_seq_lens,
                         )
                 if not skip_compressor:
+                    if timers is not None:
+                        timers.mark(c4_indexer.layer_id, ModelMark.COMPRESS)
                     self.forward_indexer_compressor(
                         x=x,
                         forward_batch=forward_batch,
                         layer_id=c4_indexer.layer_id,
                         compressor=c4_indexer.compressor,
                     )
+                    if timers is not None:
+                        timers.mark(c4_indexer.layer_id, ModelMark.AFTER_COMPRESS)
                 if gpu_first:
                     self._score_c4_indexer_on_device(
                         c4_indexer,

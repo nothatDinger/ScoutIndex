@@ -70,6 +70,7 @@ from sglang.srt.layers.attention.dsa.utils import (
     is_dsa_enable_prefill_cp,
 )
 from sglang.srt.layers.attention.dsv4.compressor import Compressor
+from sglang.srt.layers.attention.dsv4.decode_config import c4_decode_options
 from sglang.srt.layers.attention.dsv4.dsv41_sparse import (
     DeepseekV41Compressor,
     DeepseekV41Indexer,
@@ -167,6 +168,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     get_tc_piecewise_forward_context,
 )
+from sglang.srt.model_executor.runner_utils.c4_timing import ModelMark
 from sglang.srt.model_loader.utils import maybe_executor_submit, should_async_load
 from sglang.srt.model_loader.weight_utils import (
     RUNAI_STREAMER_TENSOR_ATTR,
@@ -3877,6 +3879,7 @@ class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
         super().__init__(*args, **kwargs)
         self.self_attn.wo_b.reduce_results = False
         self.mlp.reduce_results = False
+        self._time_c4_model = c4_decode_options().model_timing
         declarations = hc_boundary.stages(self.config, self.layer_id, layer=self)
         self.attn_boundary, self.ffn_boundary = append_stages(
             (declarations[0], self.input_layernorm),
@@ -3920,6 +3923,18 @@ class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
         *,
         allow_cross_layer_fusion=True,
     ):
+        timers = None
+        if self._time_c4_model and forward_batch.forward_mode.is_decode():
+            meta = getattr(get_attn_backend(), "forward_metadata", None)
+            indexer = getattr(meta, "indexer_metadata", None)
+            cpu = getattr(indexer, "cpu_indexer", None)
+            if cpu is not None:
+                timers = cpu.get_model_timers(
+                    self.config.num_hidden_layers, positions.device
+                )
+                if timers is not None:
+                    timers.ratios[self.layer_id] = self.self_attn.compress_ratio
+                    timers.mark(self.layer_id, ModelMark.START)
         call = hc_boundary.LayerCall(
             input_ids, input_ids_global, allow_cross_layer_fusion
         )
@@ -3928,15 +3943,21 @@ class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
         )
         quantized = residual_batch.written_residual(forward_batch).quantized
         with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
+            if timers is not None:
+                timers.mark(self.layer_id, ModelMark.ATTENTION)
             hidden_states = self._run_boundary_attention(
                 hidden_states, positions, forward_batch, quantized
             )
+            if timers is not None:
+                timers.mark(self.layer_id, ModelMark.AFTER_ATTENTION)
             hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.prepare(
             hidden_states, forward_batch, read_context=call
         )
         transport = self.ffn_boundary.transport_context(forward_batch)
         with self.ffn_boundary.exit(forward_batch) as output:
+            if timers is not None:
+                timers.mark(self.layer_id, ModelMark.MLP)
             hidden_states = self.mlp(
                 hidden_states,
                 forward_batch,
@@ -3946,7 +3967,12 @@ class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
                 return_moe_output=transport.return_moe_output,
                 leave_output_sum=True,
             )
-            return output.finish(hidden_states)
+            if timers is not None:
+                timers.mark(self.layer_id, ModelMark.AFTER_MLP)
+            result = output.finish(hidden_states)
+            if timers is not None:
+                timers.mark(self.layer_id, ModelMark.END)
+            return result
 
     @functools.cached_property
     def _can_fuse_attn_mhc(self) -> bool:

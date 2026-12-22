@@ -302,6 +302,9 @@ struct LayerHostStats {
   double cpu_ms = 0.0;
   int64_t submit_ns = 0;
   bool amx = false;
+  bool short_lut = false;
+  bool pipelined = false;
+  bool fused_query = false;
   int64_t avx512_topk_rows = 0;
   int64_t batch_rows = 0;
   int64_t batch_calls = 0;

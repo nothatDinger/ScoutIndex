@@ -26,7 +26,11 @@ from sglang.srt.layers.attention.dsv4.cpu_numa import (
     _parse_cpulist,
     index_placement,
 )
-from sglang.srt.layers.attention.dsv4.decode_config import c4_timing_dir
+from sglang.srt.layers.attention.dsv4.decode_config import (
+    C4DecodeOptions,
+    c4_decode_options,
+    c4_timing_dir,
+)
 from sglang.srt.layers.attention.dsv4.row_shard import RowShard
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
@@ -36,6 +40,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakab
     get_current_stream,
 )
 from sglang.srt.model_executor.runner_utils.c4_timing import (
+    C4ModelTiming,
     C4Stage,
     current_c4_sample,
     stage_intervals,
@@ -111,6 +116,9 @@ class IndexPrediction:
     mailbox_slot: int | None = None
     d2h_done: torch.Event | None = None
     kv_prefetch_done: torch.Event | None = None
+    # A local projection still consumes a global raw-index buffer and performs
+    # the usual TP gather. The D2H and tail merge operands are already sliced.
+    global_rows: int | None = None
 
     @staticmethod
     def take(batch, layer_id: int) -> IndexPrediction | None:
@@ -343,6 +351,8 @@ class CPUDecodeIndexer:
             self.ahead_scoring = default_ahead_scoring
         self._time_c4 = default_ahead_scoring == self.ahead_scoring == "target_main"
         self._sample = None
+        self.model_timers = None
+        self.options = c4_decode_options() if self._time_c4 else C4DecodeOptions()
         if self.ahead_scoring not in ("early_worker", "target_worker", "target_main"):
             raise ValueError(
                 "SGLANG_DEBUG_INDEX_AHEAD_SCORING expects auto, early_worker, "
@@ -407,6 +417,15 @@ class CPUDecodeIndexer:
             payload, split_scales = pool.get_host_index_k_buffers(layer_id)
             return split_scales is None and payload.is_pinned()
         return False
+
+    def get_model_timers(self, num_layers, device):
+        if not self.options.model_timing or device.type != "cuda":
+            return None
+        if self.model_timers is None:
+            with _relaxed_cuda_capture_mode(device):
+                self.model_timers = C4ModelTiming(num_layers, device)
+            self.model_timers.begin(self._sample)
+        return self.model_timers
 
     @eager_on_graph
     @profile_method("c4_index.prepare_metadata", nvtx_enabled=NVTX_FORWARD_ENABLED)
@@ -501,6 +520,8 @@ class CPUDecodeIndexer:
         if self._gpu_first_spec is not None:
             _, num_reqs, _ = self._gpu_first_spec
             ws_step = self._prepare_mailbox_step(num_reqs)
+        if self.model_timers is not None:
+            self.model_timers.begin(self._sample)
         if self._sample is not None:
             self._sample.prepare_ms = (perf_counter_ns() - started) * 1e-6
             self._sample.ready.record()
@@ -555,6 +576,7 @@ class CPUDecodeIndexer:
             fp8_dtype=fp8_dtype,
             preshuffle=preshuffle,
             use_amx=self.use_amx,
+            options=self.options,
         )
 
     def bind_gpu_first_in_graph(
@@ -742,6 +764,18 @@ class CPUDecodeIndexer:
         batch.index_prediction = prediction
         return stage_args if stage_with_topk else None
 
+    def local_prediction_slice(self, rows: int) -> slice | None:
+        # The CPU-first bootstrap still stages a global query via a callback.
+        # Gate on static bucket dimensions only, so every TP peer agrees.
+        if not self.options.local_prediction or self._gpu_first_spec is None:
+            return None
+        shard = self._shard_for(rows)
+        if shard is None or shard.world <= 1:
+            return None
+        if shard.rows_per_rank(rows) * (shard.world - 1) >= rows:
+            return None  # Empty shard: use the original projection on all ranks.
+        return shard.local_rows(rows)
+
     def predict_in_graph(
         self,
         batch,
@@ -756,6 +790,7 @@ class CPUDecodeIndexer:
         weight_scale: float,
         slot_idx: int,
         stage_in_graph: bool,
+        local_projection: bool = False,
     ) -> tuple[IndexerQuery, torch.Tensor, int] | None:
         ws = self._in_graph_ws
         assert ws is not None, (
@@ -768,12 +803,19 @@ class CPUDecodeIndexer:
             preshuffle,
             weight_scale,
             mailbox_slot=slot_idx,
+            global_rows=out_shape[0] if local_projection else None,
         )
         if stage_in_graph:
             rows = slice(0, out_shape[0])
             shard = self._shard_for(out_shape[0])
             if shard is not None:
                 rows = shard.local_rows(out_shape[0])
+            if local_projection:
+                assert shard is not None
+                rows = slice(0, rows.stop - rows.start)
+                assert weights.shape[0] == rows.stop
+                assert (q[0] if isinstance(q, tuple) else q).shape[0] == rows.stop
+            ws.projection_rows[slot_idx] = weights.shape[0]
             prediction.d2h_done = ws.stage_query_d2h(
                 slot_idx,
                 q,
@@ -873,10 +915,14 @@ class CPUDecodeIndexer:
             q_local = q
             w_local = weights
         else:
-            rows = shard.local_rows(out.size(0))
             local = out.new_empty((shard.rows_per_rank(out.size(0)), out.size(1)))
-            q_local = (q[0][rows], q[1][rows]) if isinstance(q, tuple) else q[rows]
-            w_local = weights[rows]
+            if prediction.global_rows is not None:
+                assert prediction.global_rows == out.size(0)
+                q_local, w_local = q, weights
+            else:
+                rows = shard.local_rows(out.size(0))
+                q_local = (q[0][rows], q[1][rows]) if isinstance(q, tuple) else q[rows]
+                w_local = weights[rows]
 
         c4_wait_and_tail_merge(
             step_ctrl=ws.step_ctrl_dev,
@@ -1605,6 +1651,7 @@ class _C4MailboxWorkspace:
         preshuffle: bool,
         kernel_mod: ModuleType,
         worker: Any,
+        options: C4DecodeOptions = C4DecodeOptions(),
     ):
         from sglang.srt.mem_cache.pool_host.common import alloc_mapped_host_buffer
 
@@ -1616,6 +1663,7 @@ class _C4MailboxWorkspace:
         self.kernel_mod = kernel_mod
         self.worker = worker
         self.num_layers = len(chain)
+        self.projection_rows = [global_rows] * self.num_layers
         self.local_rows = local_rows
         self.topk = topk
         self.heads = heads
@@ -1638,8 +1686,17 @@ class _C4MailboxWorkspace:
             (local_rows, 4 + 2 * max_dirty), torch.int32, device
         )
 
+        fp8_amx = not fp4 and fp8_dtype == torch.float8_e4m3fn
         self.plan = kernel_mod.C4MailboxPlan(
-            self.num_layers, local_rows, topk, heads, page_size, fp4
+            self.num_layers,
+            local_rows,
+            topk,
+            heads,
+            page_size,
+            fp4,
+            short_lut=fp8_amx and options.short_lut,
+            pipeline=fp8_amx and options.pipeline,
+            fused_query=fp8_amx and options.fused_query,
         )
         self.plan.bind_control(
             self.step_ctrl_host, self.mailbox_sync_host, self.dirty_meta_host
@@ -1972,7 +2029,7 @@ class _C4MailboxWorkspace:
                 if has_rows and q_begin_ns and q_end_ns >= q_begin_ns
                 else 0.0
             )
-            entry = dict(host_stats[p])
+            entry = dict(host_stats[p], projection_rows=self.projection_rows[p])
             if timers:
                 entry.update(stage_intervals(timers, p))
                 entry["q_to_consumer_ms"] = (
@@ -2020,6 +2077,7 @@ def _get_mailbox_workspace(
     fp8_dtype: torch.dtype,
     preshuffle: bool,
     use_amx: bool,
+    options: C4DecodeOptions = C4DecodeOptions(),
 ) -> _C4MailboxWorkspace:
     dev = torch.device(device)
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
@@ -2040,6 +2098,7 @@ def _get_mailbox_workspace(
         fp8_dtype,
         preshuffle,
         id(kernel_mod),
+        options,
     )
     with _MAILBOX_LOCK:
         ws = _MAILBOX_WORKSPACES.get(key)
@@ -2060,6 +2119,7 @@ def _get_mailbox_workspace(
         preshuffle=preshuffle,
         kernel_mod=kernel_mod,
         worker=worker,
+        options=options,
     )
     with _MAILBOX_LOCK:
         _MAILBOX_WORKSPACES[key] = ws

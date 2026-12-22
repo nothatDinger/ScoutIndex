@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <optional>
 #include <type_traits>
 
@@ -542,26 +543,69 @@ batch_topk(const at::Tensor &query, const at::Tensor &weights,
   return {hits, elapsed};
 }
 
+// Only mailbox FP8 AMX batches opt in. Keep the standalone CPU operators
+// and the general (FP4, pinned or shared dirty slots) path unchanged.
+struct Fp8Options {
+  bool short_lut = false;
+  bool pipeline = false;
+  bool fused_query = false;
+};
+
+struct WeightRows {
+  const void *src;
+  at::ScalarType dtype;
+  float scale;
+  int heads;
+  float *dst;
+
+  void unpack(int64_t row) const {
+    const auto offset = row * heads;
+    float *out = dst + offset;
+    if (dtype == at::kFloat) {
+      const auto *p = static_cast<const float *>(src) + offset;
+      for (int h = 0; h < heads; ++h)
+        out[h] = p[h] * scale;
+    } else if (dtype == at::kBFloat16) {
+      const auto *p = static_cast<const uint16_t *>(src) + offset;
+      for (int h = 0; h < heads; ++h)
+        out[h] = c4_mailbox::bf16_bits_to_f32(p[h]) * scale;
+    } else {
+      const auto *p = static_cast<const at::Half *>(src) + offset;
+      for (int h = 0; h < heads; ++h)
+        out[h] = static_cast<float>(p[h]) * scale;
+    }
+  }
+};
+
+struct Fp8Batch {
+  Fp8Options options;
+  const uint8_t *query = nullptr;
+  WeightRows weights{};
+  std::function<void()> materialize;
+};
+
 struct HistRunMetrics {
   double score_ms = 0.0;
   double select_ms = 0.0;
   bool used_amx = false;
+  bool short_lut = false;
+  bool pipelined = false;
+  bool fused_query = false;
   int64_t avx512_topk_rows = 0;
   int64_t batch_rows = 0;
   int64_t batch_calls = 0;
 };
 
 template <bool FP4>
-HistRunMetrics
-hist_topk_raw(const float *q_all, const float *w_all, const at::Tensor &keys,
-              const at::Tensor &scales, const at::Tensor &pages,
-              const int32_t *dirty_meta_base, int64_t dirty_stride,
-              int64_t local_rows, int64_t heads, int64_t topk, const float *lut,
-              int num_threads, bool try_amx, bool use_simd, bool use_batch,
-              int32_t num_init_tokens, int32_t num_local_tokens, bool profile,
-              bool &amx_disabled_sticky, int32_t *out_indices,
-              float *out_scores, std::vector<float> &logits_scratch,
-              const AffinityPlan *affinity = nullptr) {
+HistRunMetrics hist_topk_raw(
+    const float *q_all, const float *w_all, const at::Tensor &keys,
+    const at::Tensor &scales, const at::Tensor &pages,
+    const int32_t *dirty_meta_base, int64_t dirty_stride, int64_t local_rows,
+    int64_t heads, int64_t topk, const float *lut, int num_threads,
+    bool try_amx, bool use_simd, bool use_batch, int32_t num_init_tokens,
+    int32_t num_local_tokens, bool profile, bool &amx_disabled_sticky,
+    int32_t *out_indices, float *out_scores, std::vector<float> &logits_scratch,
+    const AffinityPlan *affinity = nullptr, const Fp8Batch *fp8 = nullptr) {
   using Scale = ScaleType<FP4>;
   HistRunMetrics metrics{};
   const auto table = pages.accessor<int32_t, 2>();
@@ -613,6 +657,13 @@ hist_topk_raw(const float *q_all, const float *w_all, const at::Tensor &keys,
     }
   }
 
+  // When any row needs the general path, materialize the entire original
+  // input once. Also do this if an AMX worker fails after the plan was built.
+  const bool fuse = fp8 && fp8->options.fused_query && allow_amx &&
+                    general_rows.empty() && !fast_batch.empty();
+  if (fp8 && fp8->options.fused_query && !fuse)
+    fp8->materialize();
+
   // If only 1 fast row exists without batch need, still fine to run through
   // fast_batch when use_batch is enabled (avoids extra branches).
   if (!fast_batch.empty()) {
@@ -638,6 +689,10 @@ hist_topk_raw(const float *q_all, const float *w_all, const at::Tensor &keys,
       if (with_amx && static_cast<int64_t>(packed_rows.size()) < count)
         packed_rows.resize(count);
       auto *packed = with_amx ? packed_rows.data() : nullptr;
+      const bool use_short = with_amx && fp8 && fp8->options.short_lut;
+      const bool pipeline = with_amx && fp8 && fp8->options.pipeline &&
+                            k.stride(2) == 128 && k.stride(3) == 16 &&
+                            k.stride(4) == 1;
       std::string failure;
 #endif
 #pragma omp parallel num_threads(workers) if (workers > 1)
@@ -648,11 +703,22 @@ hist_topk_raw(const float *q_all, const float *w_all, const at::Tensor &keys,
         if (with_amx) {
           worker_ok = c4_amx::check_worker(failure);
 #pragma omp for schedule(static)
-          for (int64_t i = 0; i < count; ++i)
-            if (worker_ok)
-              c4_amx::pack_query(packed[i],
-                                 q_all + fast_batch[i].first * heads * kHeadDim,
+          for (int64_t i = 0; i < count; ++i) {
+            if (!worker_ok)
+              continue;
+            const auto row = fast_batch[i].first;
+            if (fuse) {
+              const auto *src = fp8->query + row * heads * kHeadDim;
+              fp8->weights.unpack(row);
+              if (use_short)
+                c4_amx::pack_fp8_query<true>(packed[i], src, heads, lut);
+              else
+                c4_amx::pack_fp8_query<false>(packed[i], src, heads, lut);
+            } else {
+              c4_amx::pack_query(packed[i], q_all + row * heads * kHeadDim,
                                  heads, lut, FP4);
+            }
+          }
         }
         const bool ready = !with_amx || failure.empty();
 #else
@@ -664,6 +730,10 @@ hist_topk_raw(const float *q_all, const float *w_all, const at::Tensor &keys,
           const auto end = tiles * (rank + 1) / team;
           int64_t i = std::upper_bound(offsets.begin(), offsets.end(), begin) -
                       offsets.begin() - 1;
+#ifdef SGLANG_INDEXER_AMX
+          if (pipeline)
+            c4_amx::begin_tiles();
+#endif
           for (; i < count && offsets[i] < end; ++i) {
             const auto [row, clean_len] = fast_batch[i];
             const auto first = std::max(begin, offsets[i]) - offsets[i];
@@ -671,9 +741,29 @@ hist_topk_raw(const float *q_all, const float *w_all, const at::Tensor &keys,
             float *dst = scores + offsets[i] * kTile;
 #ifdef SGLANG_INDEXER_AMX
             if (with_amx) {
-              c4_amx::worker<FP4>(packed[i], w_all + row * heads, k, s,
-                                  table[row], clean_len, heads, lut, dst, first,
-                                  last);
+              const auto *w = w_all + row * heads;
+              if constexpr (FP4) {
+                c4_amx::worker<true>(packed[i], w, k, s, table[row], clean_len,
+                                     heads, lut, dst, first, last);
+              } else {
+                // Choose the specialization outside the inner tile loop.
+                auto run = [&](auto small, auto overlap) {
+                  c4_amx::worker<false, decltype(small)::value,
+                                 decltype(overlap)::value>(
+                      packed[i], w, k, s, table[row], clean_len, heads, lut,
+                      dst, first, last);
+                };
+                if (pipeline) {
+                  if (use_short)
+                    run(std::true_type{}, std::true_type{});
+                  else
+                    run(std::false_type{}, std::true_type{});
+                } else if (use_short) {
+                  run(std::true_type{}, std::false_type{});
+                } else {
+                  run(std::false_type{}, std::false_type{});
+                }
+              }
             } else
 #endif
             {
@@ -682,6 +772,10 @@ hist_topk_raw(const float *q_all, const float *w_all, const at::Tensor &keys,
                                heads, lut, dst, first, last);
             }
           }
+#ifdef SGLANG_INDEXER_AMX
+          if (pipeline)
+            c4_amx::end_tiles();
+#endif
         }
 #pragma omp barrier
         if (profile) {
@@ -723,6 +817,9 @@ hist_topk_raw(const float *q_all, const float *w_all, const at::Tensor &keys,
 #ifdef SGLANG_INDEXER_AMX
       if (with_amx && !failure.empty())
         return false;
+      metrics.short_lut = use_short;
+      metrics.pipelined = pipeline;
+      metrics.fused_query = with_amx && fuse;
 #endif
       for (int64_t i = 0; i < count; ++i) {
         if (selected[i] == 1) {
@@ -756,6 +853,8 @@ hist_topk_raw(const float *q_all, const float *w_all, const at::Tensor &keys,
       if (!run_batch_scoring(true)) {
         amx_disabled_sticky = true;
         allow_amx = false;
+        if (fuse)
+          fp8->materialize();
         std::fill(selected.begin(), selected.end(), 0);
         run_batch_scoring(false);
       }
@@ -1089,6 +1188,7 @@ void cpu_tail_merge(const at::Tensor &hist_indices,
 struct C4MailboxPlan {
   struct LayerSlot {
     bool configured = false;
+    Fp8Options options;
     int64_t layer_id = 0;
     at::Tensor keys;
     at::Tensor scales;
@@ -1103,9 +1203,11 @@ struct C4MailboxPlan {
   };
 
   C4MailboxPlan(int num_layers, int local_rows, int topk, int heads,
-                int page_size, bool fp4)
-      : num_layers_(num_layers), local_rows_(local_rows), topk_(topk),
-        heads_(heads), page_size_(page_size), fp4_(fp4), layers_(num_layers),
+                int page_size, bool fp4, bool short_lut = false,
+                bool pipeline = false, bool fused_query = false)
+      : options_{short_lut, pipeline, fused_query}, num_layers_(num_layers),
+        local_rows_(local_rows), topk_(topk), heads_(heads),
+        page_size_(page_size), fp4_(fp4), layers_(num_layers),
         last_stats_(num_layers) {
     TORCH_CHECK(num_layers >= 1 && local_rows >= 1 && topk >= 1 && heads >= 1 &&
                     page_size >= kTile,
@@ -1184,6 +1286,16 @@ struct C4MailboxPlan {
 
     std::lock_guard<std::mutex> lk(stats_mu_);
     auto &lay = layers_[slot_idx];
+#ifdef SGLANG_INDEXER_AMX
+    if (!fp4_) {
+      TORCH_CHECK(values.scalar_type() == at::kFloat && values.numel() == 256,
+                  "expected the 256-entry FP8 value table");
+      lay.options = options_;
+      lay.options.short_lut =
+          options_.short_lut &&
+          c4_amx::sign_symmetric(values.const_data_ptr<float>());
+    }
+#endif
     lay.layer_id = layer_id;
     lay.keys = keys;
     lay.scales = scales;
@@ -1204,6 +1316,7 @@ struct C4MailboxPlan {
     return last_stats_;
   }
 
+  const Fp8Options options_;
   int num_layers_ = 0;
   int local_rows_ = 0;
   int topk_ = 0;
@@ -1239,6 +1352,9 @@ stats_to_pylist(const std::vector<c4_mailbox::LayerHostStats> &snap) {
     d["cpu_ms"] = s.cpu_ms;
     d["submit_ns"] = s.submit_ns;
     d["amx"] = s.amx;
+    d["short_lut"] = s.short_lut;
+    d["pipelined"] = s.pipelined;
+    d["fused_query"] = s.fused_query;
     d["avx512_topk_rows"] = s.avx512_topk_rows;
     d["batch_rows"] = s.batch_rows;
     d["batch_calls"] = s.batch_calls;
@@ -1443,6 +1559,13 @@ private:
 #endif
   }
 
+  WeightRows weight_rows(const C4MailboxPlan &plan,
+                         const C4MailboxPlan::LayerSlot &lay) {
+    return {lay.in_weights.const_data_ptr(), lay.in_weights.scalar_type(),
+            lay.split_scales ? lay.weight_scale : 1.0f, plan.heads_,
+            w_buf_.data()};
+  }
+
   void dequantize_layer_inputs(const C4MailboxPlan &plan,
                                const C4MailboxPlan::LayerSlot &lay,
                                const std::vector<int64_t> &scored_rows,
@@ -1455,18 +1578,7 @@ private:
     const uint8_t *qs_bytes =
         fp4 ? static_cast<const uint8_t *>(lay.in_q_scales.const_data_ptr())
             : nullptr;
-    const auto w_dtype = lay.in_weights.scalar_type();
-    const float *w_f32 = w_dtype == at::kFloat
-                             ? lay.in_weights.const_data_ptr<float>()
-                             : nullptr;
-    const uint16_t *w_u16 =
-        w_dtype == at::kBFloat16
-            ? static_cast<const uint16_t *>(lay.in_weights.const_data_ptr())
-            : nullptr;
-    const at::Half *w_f16 = (w_dtype != at::kFloat && w_dtype != at::kBFloat16)
-                                ? lay.in_weights.const_data_ptr<at::Half>()
-                                : nullptr;
-    const float w_scale = lay.split_scales ? lay.weight_scale : 1.0f;
+    const auto weights = weight_rows(plan, lay);
     const int64_t n_rows = static_cast<int64_t>(scored_rows.size());
     const int64_t total_heads = n_rows * heads;
     const bool par_deq = workers > 1 && total_heads >= 64;
@@ -1501,22 +1613,8 @@ private:
             q_head[idx + 3] = lut[q_src[idx + 3]];
           }
         }
-        if (h == 0) {
-          float *w_dst = w_buf_.data() + lr * heads;
-          if (w_dtype == at::kFloat) {
-            const float *src = w_f32 + lr * heads;
-            for (int64_t wh = 0; wh < heads; ++wh)
-              w_dst[wh] = src[wh] * w_scale;
-          } else if (w_dtype == at::kBFloat16) {
-            const uint16_t *src = w_u16 + lr * heads;
-            for (int64_t wh = 0; wh < heads; ++wh)
-              w_dst[wh] = c4_mailbox::bf16_bits_to_f32(src[wh]) * w_scale;
-          } else {
-            const at::Half *src = w_f16 + lr * heads;
-            for (int64_t wh = 0; wh < heads; ++wh)
-              w_dst[wh] = static_cast<float>(src[wh]) * w_scale;
-          }
-        }
+        if (h == 0)
+          weights.unpack(lr);
       }
     }
   }
@@ -1622,8 +1720,19 @@ private:
           }
           const Clock::time_point t_q_arrived = Clock::now();
 
-          dequantize_layer_inputs(plan, lay, scored_rows, step_workers,
-                                  &aff_plan);
+          Fp8Batch fp8;
+          fp8.options = lay.options;
+          auto materialize = [&] {
+            dequantize_layer_inputs(plan, lay, scored_rows, step_workers,
+                                    &aff_plan);
+          };
+          if (fp8.options.fused_query) {
+            fp8.query = static_cast<const uint8_t *>(lay.in_q.const_data_ptr());
+            fp8.weights = weight_rows(plan, lay);
+            fp8.materialize = materialize;
+          } else {
+            materialize();
+          }
 
           bool amx_dis =
               __atomic_load_n(&amx_disabled_sticky_, __ATOMIC_ACQUIRE);
@@ -1647,7 +1756,8 @@ private:
                 cfg.use_amx, cfg.use_avx512_topk, cfg.use_batch,
                 cfg.num_init_tokens, cfg.num_local_tokens, cfg.record_timing,
                 amx_dis, lay.out_indices.data_ptr<int32_t>(),
-                lay.out_scores.data_ptr<float>(), logits_scratch_, &aff_plan);
+                lay.out_scores.data_ptr<float>(), logits_scratch_, &aff_plan,
+                &fp8);
           }
           if (amx_dis)
             __atomic_store_n(&amx_disabled_sticky_, true, __ATOMIC_RELEASE);
@@ -1664,6 +1774,9 @@ private:
             st.score_ms = run_m.score_ms;
             st.select_ms = run_m.select_ms;
             st.amx = run_m.used_amx;
+            st.short_lut = run_m.short_lut;
+            st.pipelined = run_m.pipelined;
+            st.fused_query = run_m.fused_query;
             st.avx512_topk_rows = run_m.avx512_topk_rows;
             st.batch_rows = run_m.batch_rows;
             st.batch_calls = run_m.batch_calls;
@@ -1762,8 +1875,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
   pybind11::class_<C4MailboxPlan, std::shared_ptr<C4MailboxPlan>>(
       m, "C4MailboxPlan")
-      .def(pybind11::init<int, int, int, int, int, bool>(), "num_layers"_a,
-           "local_rows"_a, "topk"_a, "heads"_a, "page_size"_a, "fp4"_a = false)
+      .def(pybind11::init<int, int, int, int, int, bool, bool, bool, bool>(),
+           "num_layers"_a, "local_rows"_a, "topk"_a, "heads"_a, "page_size"_a,
+           "fp4"_a = false, "short_lut"_a = false, "pipeline"_a = false,
+           "fused_query"_a = false)
       .def("bind_control", &C4MailboxPlan::bind_control, "step_ctrl"_a,
            "mailbox_sync"_a, "dirty_meta"_a)
       .def("configure_layer", &C4MailboxPlan::configure_layer, "slot_idx"_a,

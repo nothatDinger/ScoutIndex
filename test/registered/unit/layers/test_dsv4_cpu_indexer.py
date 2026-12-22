@@ -265,6 +265,116 @@ class TestC4CPUIndexer(unittest.TestCase):
         torch.cuda.synchronize()
         self.assertEqual(host.sum().item(), 29 * host.numel())
 
+    def test_decode_opts_do_not_leak_to_pd_prefill(self):
+        from sglang.srt.layers.attention.dsv4.decode_config import (
+            C4DecodeOptions,
+            c4_decode_options,
+        )
+        from sglang.srt.runtime_context import get_context
+
+        with (
+            envs.SGLANG_DSV4_C4_LOCAL_PREDICTION.override(True),
+            envs.SGLANG_DSV4_C4_MODEL_TIMING.override(True),
+            envs.SGLANG_DSV4_C4_TIMING_DIR.override("/unused"),
+            envs.SGLANG_DSV4_CPU_INDEXER_SHORT_LUT.override(True),
+            envs.SGLANG_DSV4_CPU_INDEXER_PIPELINE.override(True),
+            envs.SGLANG_DSV4_CPU_INDEXER_FUSED_QUERY.override(True),
+        ):
+            with get_context().override_server_args(disaggregation_mode="prefill"):
+                self.assertEqual(c4_decode_options(), C4DecodeOptions())
+            with get_context().override_server_args(disaggregation_mode="decode"):
+                self.assertTrue(all(c4_decode_options()))
+                with envs.SGLANG_DSV4_C4_TIMING_DIR.override(None):
+                    self.assertFalse(c4_decode_options().model_timing)
+
+    def test_model_probe_separates_nested_main_stream_intervals(self):
+        mark = c4_timing.ModelMark
+        host = torch.zeros(8 + len(mark) * 3, dtype=torch.int64)
+        with patch(
+            "sglang.srt.mem_cache.pool_host.common.alloc_mapped_host_buffer",
+            return_value=(host, host),
+        ):
+            timers = c4_timing.C4ModelTiming(3, torch.device("cpu"))
+        sample = SimpleNamespace()
+        timers.begin(sample)
+        timers.ratios[2] = 4
+        self.assertEqual(host[1], 1)
+        stamps = host[8:].view(3, -1)
+        stamps[2] = torch.tensor([1, 2, 8, 9, 12, 13, 3, 4, 0, 0]) * 1000000
+        # An intervening unprobed replay must not erase the pending sample.
+        timers.begin(None)
+        self.assertEqual(host[1], 0)
+        (record,) = sample.model_reader()
+        self.assertEqual(record["attention_ms"], 6)
+        self.assertEqual(record["mlp_ms"], 3)
+        self.assertEqual(record["predict_ms"], 1)
+        self.assertNotIn("index_compress_ms", record)
+
+    def test_tp_local_prediction_stages_and_merges_each_row_once(self):
+        from sglang.srt.layers.attention.dsv4 import cpu_indexer
+        from sglang.srt.layers.attention.dsv4.row_shard import RowShard
+
+        with envs.SGLANG_DSV4_C4_LOCAL_PREDICTION.override(True):
+            cpu = CPUDecodeIndexer(64)
+        group = Mock()
+        ws = Mock(
+            projection_rows=[0],
+            hist_indices_dev=[None],
+            hist_scores_dev=[None],
+            kv_payload_dev=[None],
+            effective_weight_scale=[1.0],
+        )
+        cpu._in_graph_ws = ws
+        self.assertIsNone(cpu.local_prediction_slice(288))
+        for size in (288, 290):
+            expected = torch.arange(size).view(-1, 1)
+            seen = []
+            for rank in range(4):
+                cpu.row_shard = RowShard(group=group, rank=rank, world=4, row_align=1)
+                cpu._gpu_first_spec = None
+                self.assertIsNone(cpu.local_prediction_slice(size))
+                cpu._gpu_first_spec = (0, size, 1)
+                self.assertIsNone(cpu.local_prediction_slice(3))
+                self.assertIsNone(cpu.local_prediction_slice(5))
+                rows = cpu.local_prediction_slice(size)
+                q = expected[rows]
+                seen.append(q)
+                batch = SimpleNamespace()
+                cpu.predict_in_graph(
+                    batch,
+                    2,
+                    q,
+                    q,
+                    (size, 1),
+                    num_reqs=size,
+                    fp8_dtype=FP8_DTYPE,
+                    preshuffle=False,
+                    weight_scale=1.0,
+                    slot_idx=0,
+                    stage_in_graph=True,
+                    local_projection=True,
+                )
+                self.assertEqual(ws.projection_rows[0], len(q))
+                self.assertEqual(ws.stage_query_d2h.call_args.args[3], slice(0, len(q)))
+                prediction = IndexPrediction.take(batch, 2)
+                self.assertEqual(prediction.global_rows, size)
+                out = torch.empty_like(expected)
+                with (
+                    patch.object(cpu_indexer, "get_current_stream"),
+                    patch(
+                        "sglang.kernels.ops.attention.dsv4.c4_tail_merge.c4_wait_and_tail_merge"
+                    ) as merge,
+                ):
+                    cpu.write_topk_in_graph(
+                        out, prediction=prediction, is_last_csa=False
+                    )
+                self.assertIs(merge.call_args.kwargs["q"], q)
+                self.assertIs(merge.call_args.kwargs["weights"], q)
+                gathered, local = group.all_gather_into_tensor.call_args.args
+                self.assertEqual(len(local), (size + 3) // 4)
+                self.assertEqual(len(gathered), 4 * len(local))
+            self.assertTrue(torch.equal(torch.cat(seen), expected))
+
     def test_stage_clocks_leave_absent_stages_zero(self):
         stage = c4_timing.C4Stage
         stamps = [0] * 32
@@ -2252,6 +2362,100 @@ class TestC4CPUIndexer(unittest.TestCase):
                                     merged.sort(dim=-1).values.tolist(),
                                     ref.sort(dim=-1).values.tolist(),
                                 )
+
+    def test_fp8_mailbox_optimizations_match_baseline(self):
+        from itertools import product
+
+        kernel = _cpu_kernel(amx=True)
+        amx = not kernel.amx_unavailable_reason()
+        generator = torch.Generator().manual_seed(472)
+        rows, topk, page = 4, 512, 64
+        lengths = torch.tensor([601, 576, 515, 7], dtype=torch.int32)
+        pages = torch.arange(1, 41, dtype=torch.int32).view(rows, 10)
+        payload = (
+            torch.randn(41, page * 132, generator=generator)
+            .to(FP8_DTYPE)
+            .view(torch.uint8)
+        )
+        keys, scales = index_key_views(payload, None, page, False, False)
+        scales.uniform_(0.02, 0.1, generator=generator)
+        values = _value_table(FP8_DTYPE).clone()
+        worker = kernel.C4MailboxWorker()
+        try:
+
+            def run(flags, heads, q, w, dirty):
+                ctrl = torch.zeros(8, dtype=torch.int64)
+                sync = torch.zeros((1, 16), dtype=torch.int64)
+                meta = torch.zeros(rows, 20, dtype=torch.int32)
+                self.assertTrue(
+                    kernel.build_dirty_meta(
+                        pages, lengths, dirty, page, topk, 0, rows, meta
+                    )
+                )
+                indices = torch.full((rows, topk), -2, dtype=torch.int32)
+                scores = torch.zeros(rows, topk, dtype=torch.float32)
+                plan = kernel.C4MailboxPlan(1, rows, topk, heads, page, False, *flags)
+                plan.bind_control(ctrl, sync, meta)
+                plan.configure_layer(
+                    0,
+                    22,
+                    keys,
+                    scales,
+                    values,
+                    0.375,
+                    True,
+                    q,
+                    None,
+                    w,
+                    indices,
+                    scores,
+                )
+                seq = worker.allocate_step_seq()
+                ctrl[:3] = torch.tensor([seq, 1, 1])
+                sync[0, 0] = seq
+                worker.kick_plan(plan, seq, pages, 3, True, True, True, 0, 0, True)
+                worker.wait_step(seq)
+                return indices, scores, plan.layer_stats()[0]
+
+            dirty = torch.tensor(
+                [page + int(lengths[0]) - 1, 21 * page + int(lengths[2]) - 1],
+                dtype=torch.int64,
+            )
+            for heads, dtype in (
+                (32, torch.float16),
+                (64, torch.bfloat16),
+                (64, torch.float),
+            ):
+                q = (
+                    torch.randn(rows, heads, 128, generator=generator)
+                    .to(FP8_DTYPE)
+                    .view(torch.uint8)
+                )
+                w = torch.randn(rows, heads, generator=generator).to(dtype)
+                baseline = run((False,) * 3, heads, q, w, dirty)
+                for flags in product((False, True), repeat=3):
+                    with self.subTest(heads=heads, dtype=dtype, flags=flags):
+                        indices, scores, stats = run(flags, heads, q, w, dirty)
+                        self.assertEqual(stats["amx"], amx)
+                        for name, enabled in zip(
+                            ("short_lut", "pipelined", "fused_query"), flags
+                        ):
+                            self.assertEqual(stats[name], enabled and amx)
+                        self.assertTrue(torch.equal(indices, baseline[0]))
+                        self.assertTrue(torch.equal(scores, baseline[1]))
+
+            # Interior writes force the general scorer and FP32 fallback on
+            # the mixed batch. A non-symmetric table must disable short LUT.
+            dirty[0] = page + 17
+            values[128] = 0.5
+            baseline = run((False,) * 3, heads, q, w, dirty)
+            indices, scores, stats = run((True,) * 3, heads, q, w, dirty)
+            self.assertFalse(stats["short_lut"])
+            self.assertFalse(stats["fused_query"])
+            self.assertTrue(torch.equal(indices, baseline[0]))
+            self.assertTrue(torch.equal(scores, baseline[1]))
+        finally:
+            worker.close()
 
     def test_mailbox_worker_multi_layer_and_multi_plan_concurrency(self):
         from sglang.kernels.ops.kvcache.dsv4_index_k_cache import index_key_views

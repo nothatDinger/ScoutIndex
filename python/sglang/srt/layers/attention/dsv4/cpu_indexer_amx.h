@@ -109,6 +109,13 @@ struct alignas(64) PackedQuery {
   uint16_t lut[256];
 };
 
+C4_PACK inline void pack_lut(PackedQuery &packed, const float *lut) {
+  for (int i = 0; i < 256; i += 32)
+    _mm512_store_si512(packed.lut + i, (__m512i)_mm512_cvtne2ps_pbh(
+                                           _mm512_loadu_ps(lut + i + 16),
+                                           _mm512_loadu_ps(lut + i)));
+}
+
 C4_PACK inline void pack_query(PackedQuery &packed, const float *q, int heads,
                                const float *lut, bool fp4) {
   const auto offsets = _mm512_setr_epi32(0, 16, 32, 48, 64, 80, 96, 112, 128,
@@ -122,12 +129,8 @@ C4_PACK inline void pack_query(PackedQuery &packed, const float *q, int heads,
                               (__m512i)pairs, 4);
     }
   }
-  if (!fp4) {
-    for (int i = 0; i < 256; i += 32)
-      _mm512_store_si512(packed.lut + i, (__m512i)_mm512_cvtne2ps_pbh(
-                                             _mm512_loadu_ps(lut + i + 16),
-                                             _mm512_loadu_ps(lut + i)));
-  }
+  if (!fp4)
+    pack_lut(packed, lut);
 }
 
 // Each 16-bit permute indexes 64 entries. Select among four such tables
@@ -143,6 +146,49 @@ C4_PACK inline __m512i decode_fp8(__m256i bytes, const uint16_t *lut) {
   auto d = _mm512_permutex2var_epi16(v[6], idx, v[7]);
   return _mm512_mask_blend_epi16(b7, _mm512_mask_blend_epi16(b6, a, b),
                                  _mm512_mask_blend_epi16(b6, c, d));
+}
+
+// The general LUT can be arbitrary. Check its actual sign pairs before
+// using the two-table specialization, including signed zero and NaN.
+inline bool sign_symmetric(const float *lut) {
+  for (int i = 0; i < 128; ++i) {
+    uint32_t pos, neg;
+    std::memcpy(&pos, lut + i, sizeof(pos));
+    std::memcpy(&neg, lut + i + 128, sizeof(neg));
+    if ((pos ^ neg) != 0x80000000u)
+      return false;
+  }
+  return true;
+}
+
+template <bool Short>
+C4_PACK inline __m512i unpack_fp8(__m256i bytes, const uint16_t *lut) {
+  if constexpr (!Short)
+    return decode_fp8(bytes, lut);
+  // Bits 0..5 index a pair of tables. Sign extension puts bit 7 at bit 15.
+  const auto idx = _mm512_cvtepi8_epi16(bytes);
+  const auto hi = _mm512_test_epi16_mask(idx, _mm512_set1_epi16(64));
+  const auto *v = reinterpret_cast<const __m512i *>(lut);
+  const auto a = _mm512_permutex2var_epi16(v[0], idx, v[1]);
+  const auto b = _mm512_permutex2var_epi16(v[2], idx, v[3]);
+  const auto sign = _mm512_and_si512(idx, _mm512_set1_epi16(-32768));
+  return _mm512_xor_si512(_mm512_mask_blend_epi16(hi, a, b), sign);
+}
+
+// The packed Q and K use exactly the same BF16 rounding of the supplied LUT.
+template <bool Short>
+C4_PACK inline void pack_fp8_query(PackedQuery &packed, const uint8_t *q,
+                                   int heads, const float *lut) {
+  pack_lut(packed, lut);
+  const auto offsets = _mm512_setr_epi32(0, 16, 32, 48, 64, 80, 96, 112, 128,
+                                         144, 160, 176, 192, 208, 224, 240);
+  for (int h = 0; h < heads; ++h)
+    for (int d = 0; d < 128; d += 32) {
+      const auto bytes = _mm256_loadu_si256(
+          reinterpret_cast<const __m256i *>(q + h * 128 + d));
+      _mm512_i32scatter_epi32(&packed.pairs[h / 16][d / 2][h % 16], offsets,
+                              unpack_fp8<Short>(bytes, packed.lut), 4);
+    }
 }
 
 C4_PACK inline __m512i decode_fp4(__m128i bytes, uint8_t exponent,
@@ -180,13 +226,45 @@ inline bool is_dirty_slot(int64_t pos, const int32_t *dirty_pairs,
   return false;
 }
 
-template <bool FP4, class Keys, class Scales, class Pages>
+// Only used for contiguous FP8 clean spans. The last partial tile can
+// share a page with the GPU writer. Never speculate loads past clean_len.
+template <bool Short, class Keys, class Pages>
+C4_PACK inline void load_clean_tile(uint16_t (&block)[16][128],
+                                    const uint16_t *lut, const Keys &keys,
+                                    const Pages &pages, int64_t tile,
+                                    int64_t length) {
+  const int64_t stride = keys.size(1);
+  const auto *src = keys[pages[tile / stride]][tile % stride][0][0].data();
+  const int valid = std::min<int64_t>(16, length - tile * 16);
+  for (int t = 0; t < valid; ++t)
+    for (int d = 0; d < 128; d += 32) {
+      const auto bytes = _mm256_loadu_si256(
+          reinterpret_cast<const __m256i *>(src + 128 * t + d));
+      _mm512_store_si512(block[t] + d, unpack_fp8<Short>(bytes, lut));
+    }
+  if (valid < 16)
+    std::memset(block[valid], 0, (16 - valid) * sizeof(block[0]));
+}
+
+C4_TILE inline void begin_tiles() { _tile_loadconfig(&config); }
+C4_TILE inline void end_tiles() { _tile_release(); }
+
+template <bool FP4, bool Short = false, bool Pipeline = false, class Keys,
+          class Scales, class Pages>
 C4_TILE void
 worker(const PackedQuery &packed, const float *weights, const Keys &keys,
        const Scales &scales, const Pages &pages, int64_t length, int heads,
        const float *lut, float *scores, int64_t begin, int64_t end,
        const int32_t *dirty_pairs = nullptr, int32_t dirty_count = 0) {
-  _tile_loadconfig(&config);
+  static_assert(!FP4 || (!Short && !Pipeline));
+  alignas(64) uint16_t blocks[Pipeline ? 2 : 1][16][128];
+  if constexpr (Pipeline) {
+    if (begin < end)
+      load_clean_tile<Short>(blocks[begin & 1], packed.lut, keys, pages, begin,
+                             length);
+  } else {
+    begin_tiles();
+  }
   const int64_t tiles_per_page = keys.size(1);
   const bool contig_tile = keys.stride(2) == (FP4 ? 64 : 128);
   for (int64_t tile = begin; tile < end; ++tile) {
@@ -214,34 +292,36 @@ worker(const PackedQuery &packed, const float *weights, const Keys &keys,
     const bool tile_has_dirty = dirty_count > 0 &&
                                 16 * tile + valid > dirty_pairs[0] &&
                                 16 * tile <= dirty_pairs[2 * (dirty_count - 1)];
-    alignas(64) uint16_t block[16][128];
-    for (int t = 0; t < valid; ++t) {
-      if (tile_has_dirty &&
-          is_dirty_slot(16 * tile + t, dirty_pairs, dirty_count)) {
-        std::memset(block[t], 0, sizeof(block[t]));
-        continue;
-      }
-      const auto row = keys16[t];
-      for (int g = 0; g < 4; ++g) {
-        __m512i v;
-        if constexpr (FP4) {
-          v = decode_fp4(_mm_loadu_si128((const __m128i *)row[g].data()),
-                         sf[t][g], lut);
-        } else {
-          // The two groups may be separated in preshuffled pages.
-          const auto lo = _mm_loadu_si128((const __m128i *)row[g * 2].data());
-          const auto hi =
-              _mm_loadu_si128((const __m128i *)row[g * 2 + 1].data());
-          v = decode_fp8(
-              _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1),
-              packed.lut);
+    auto &block = blocks[Pipeline ? tile & 1 : 0];
+    if constexpr (!Pipeline) {
+      for (int t = 0; t < valid; ++t) {
+        if (tile_has_dirty &&
+            is_dirty_slot(16 * tile + t, dirty_pairs, dirty_count)) {
+          std::memset(block[t], 0, sizeof(block[t]));
+          continue;
         }
-        _mm512_store_si512(block[t] + 32 * g, v);
+        const auto row = keys16[t];
+        for (int g = 0; g < 4; ++g) {
+          __m512i v;
+          if constexpr (FP4) {
+            v = decode_fp4(_mm_loadu_si128((const __m128i *)row[g].data()),
+                           sf[t][g], lut);
+          } else {
+            // The two groups may be separated in preshuffled pages.
+            const auto lo = _mm_loadu_si128((const __m128i *)row[g * 2].data());
+            const auto hi =
+                _mm_loadu_si128((const __m128i *)row[g * 2 + 1].data());
+            v = unpack_fp8<Short>(
+                _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1),
+                packed.lut);
+          }
+          _mm512_store_si512(block[t] + 32 * g, v);
+        }
       }
+      // Never read unwritten tail slots, including pages being appended to.
+      if (valid < 16)
+        std::memset(block[valid], 0, (16 - valid) * sizeof(block[0]));
     }
-    // Never read unwritten tail slots, including pages being appended to.
-    if (valid < 16)
-      std::memset(block[valid], 0, (16 - valid) * sizeof(block[0]));
 
     // GCC's tileloadd intrinsic consumes an address via inline assembly.
     // Make all writes to the stack block visible before the first tile load.
@@ -265,6 +345,13 @@ worker(const PackedQuery &packed, const float *weights, const Keys &keys,
         _tile_dpbf16ps(2, 4, 5);
         _tile_dpbf16ps(3, 4, 6);
       }
+    }
+    // Decode the next tile while this tile's AMX accumulators are live.
+    // The batch owns the tile configuration for the full worker range.
+    if constexpr (Pipeline) {
+      if (tile + 1 < end)
+        load_clean_tile<Short>(blocks[(tile + 1) & 1], packed.lut, keys, pages,
+                               tile + 1, length);
     }
     alignas(64) float dots[16][64];
     _tile_stored(0, &dots[0][0], 256);
@@ -291,7 +378,8 @@ worker(const PackedQuery &packed, const float *weights, const Keys &keys,
       scores[16 * tile + t] = score;
     }
   }
-  _tile_release();
+  if constexpr (!Pipeline)
+    end_tiles();
 }
 
 // The caller reports failures after the team joins. A failed worker never

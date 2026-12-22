@@ -21,6 +21,28 @@ LAYER_TIMES = (
 )
 
 
+def model_layout(row):
+    return tuple(
+        (layer["layer"], layer["ratio"], tuple(sorted(layer)))
+        for layer in row.get("model_layers", [])
+    )
+
+
+def model_totals(row):
+    """Sum main-stream spans on a single rank, separating nested markers."""
+    totals = Counter()
+    for layer in row["model_layers"]:
+        name = {0: "swa", 4: "csa", 128: "hca"}.get(layer["ratio"], "other")
+        totals["gpu_" + name + "_attn_ms"] += layer["attention_ms"]
+        for field in ("attn_prepare_ms", "mlp_prepare_ms", "mlp_finish_ms"):
+            totals["gpu_boundary_ms"] += layer[field]
+        totals["gpu_mlp_ms"] += layer["mlp_ms"]
+        for field in ("predict_ms", "index_compress_ms"):
+            if field in layer:
+                totals["gpu_" + field] += layer[field]
+    return totals
+
+
 def read_groups(directory, bs, tp, skip):
     groups = defaultdict(dict)
     sources = {}
@@ -53,6 +75,7 @@ def read_groups(directory, bs, tp, skip):
                 r["bucket"],
                 r["length_sum"],
                 r["backend"],
+                model_layout(r),
                 tuple(layer["layer"] for layer in r.get("layers", [])),
             )
             for r in rows
@@ -65,6 +88,10 @@ def read_groups(directory, bs, tp, skip):
             complete[0][0].get("layers", [])
         ):
             raise ValueError(f"Inconsistent CSA count at forward {fid} in {directory}")
+        if complete and model_layout(rows[0]) != model_layout(complete[0][0]):
+            raise ValueError(
+                f"Inconsistent model probes at forward {fid} in {directory}"
+            )
         complete.append(rows)
     trimmed = complete[skip:]
     if not trimmed:
@@ -79,6 +106,9 @@ def step_metrics(rows):
         values[metric] = median(r[metric] for r in rows)
     values["max_rank_period_ms"] = max(r["period_ms"] for r in rows)
     values["probe_minus_graph_ms"] = values["probe_ms"] - values["graph_ms"]
+    if rows[0].get("model_layers"):
+        totals = [model_totals(row) for row in rows]
+        values.update({field: median(t[field] for t in totals) for field in totals[0]})
     if not rows[0].get("layers"):
         return values
     for metric in ("head_ms", "prepare_ms", "prepare_gap_ms", "tail_ms"):
@@ -91,9 +121,14 @@ def step_metrics(rows):
         values[metric] = median(totals)
         if metric in ("cpu_ms", "gap_ms"):
             values["max_rank_" + metric] = max(totals)
-    values["max_rank_service_ms"] = max(
+    services = [
         sum(max(0, layer["cpu_ms"] - layer["q_wait_ms"]) for layer in r["layers"])
         for r in rows
+    ]
+    values["max_rank_service_ms"] = max(services)
+    values["service_spread_ms"] = max(services) - median(services)
+    values["max_rank_score_ms"] = max(
+        sum(layer["score_ms"] for layer in r["layers"]) for r in rows
     )
     values["sum_layer_max_gap_ms"] = sum(
         max(item["gap_ms"] for item in layers)
@@ -139,6 +174,14 @@ def summarize(directory, bs, tp, skip):
     )
     if lengths:
         print(f"Average sequence length range {min(lengths):.1f} to {max(lengths):.1f}")
+    if first.get("model_layers"):
+        model = first["model_layers"]
+        print(
+            f"{len(model)} GPU layers by compression ratio {dict(Counter(layer['ratio'] for layer in model))}, "
+            f"{sum('predict_ms' in layer for layer in model)} predictions, "
+            f"{sum('index_compress_ms' in layer for layer in model)} index compressions. "
+            "Both are included in attention. Boundary includes communication and normalization."
+        )
     if first.get("layers"):
         layers = first["layers"]
         for r in groups[0]:
@@ -171,6 +214,14 @@ def summarize(directory, bs, tp, skip):
                     f"batched {sum(s['batch_rows'] for s in scored)}/{rows} rows "
                     f"in {sum(s['batch_calls'] for s in scored)} native calls"
                 )
+            if all("projection_rows" in s for s in scored):
+                counts = sorted({s["projection_rows"] for s in scored})
+                print(f"Prediction rows/rank {counts} for bucket {first['bucket']}")
+            for flag in ("short_lut", "pipelined", "fused_query"):
+                if all(flag in s for s in scored):
+                    print(
+                        f"{flag} on {sum(s[flag] for s in scored)}/{len(scored)} scored layers"
+                    )
             if all("amx" in s for s in scored):
                 print(
                     f"AMX-BF16 selected on {sum(s['amx'] for s in scored)}/{len(scored)} scored layers across ranks"
