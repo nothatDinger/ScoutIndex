@@ -9,11 +9,17 @@ examples below only for the decode process. Keep the original prefill
 command, cache settings and process affinity. Scope generic switches such
 as `SGLANG_AUTO_NUMA_BIND` to the decode process.
 
+Run the launcher inside a four-GPU gpuq job. It preserves the order in
+`CUDA_VISIBLE_DEVICES` and requires four distinct numeric IDs or four
+distinct full GPU UUIDs. Keep `scoutindex_p1_g.py` beside the launcher
+for this check. C4 KV prefetch defaults to off. Set
+`SGLANG_DSV4_C4_KV_PREFETCH=1` on the decode command to opt in.
+
 With `--disaggregation-mode prefill`, the SWA planner keeps the original
 model-provided ratio and honors explicit overrides. The worker ignores
-the C4 NUMA node map, scheduler log directory and layer timing directory
-even if it inherits them from the environment. Standalone servers retain
-the same decode options as PD decode workers.
+the C4 KV prefetch flag, NUMA node map, scheduler log directory and layer
+timing directory even if it inherits them from the environment. Standalone
+servers retain the same decode options as PD decode workers.
 
 ## Place CPU scoring and Index K on two sockets
 

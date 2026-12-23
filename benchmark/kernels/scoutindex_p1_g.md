@@ -1,17 +1,17 @@
 # ScoutIndex P1 阶段 G 复测
 
-适用于 `scoutindex-amx`，P0 基线提交为 `08045dafc4`，P1 优化提交为 `62e94b099b`。两组在同一份代码上切换开关，无需切换提交。仅运行 DeepSeek-V4-Flash-0731 的 TP4 Decode，传输后端为 `fake`，客户端使用 `--fake-prefill`。脚本不会启动、重启或连接 Prefill、Router。现有 PD Prefill 启动参数保持原样。
+适用于包含 P1 优化的 ScoutIndex，P0 基线提交为 `08045dafc4`，P1 优化提交为 `62e94b099b`。两组在同一份代码上切换开关，无需切换提交。仅运行 DeepSeek-V4-Flash-0731 的 TP4 Decode，传输后端为 `fake`，客户端使用 `--fake-prefill`。脚本不会启动、重启或连接 Prefill、Router。现有 PD Prefill 启动参数保持原样。
 
 本轮先回答两个问题。固定真实 Decode BS 后，P1 是否降低稳定步时和 TPOT？如果 CPU 服务时间缩短，节省的时间是否体现在吞吐上？固定上限 290、最高测试档 288 的结果不能证明最大并发已经提升。
 
 ## 1. 部署
 
-拉取 `scoutindex-amx` 最新代码后，从 SGLang 仓库根目录运行。仓库已包含[一键脚本](run_scoutindex_g.sh)和[启动、压测及统计程序](scoutindex_p1_g.py)。沿用上轮的 Python、CUDA、AMX 和模型环境，按实际情况调整模型路径、结果目录和 GPU 编号。默认使用 D 的 4、5、6、7 号卡和本地端口 30011。
+在 gpuq 分配的四卡作业内，从仓库根目录运行[一键脚本](run_scoutindex_g.sh)或[启动、压测及统计程序](scoutindex_p1_g.py)。沿用上轮的 Python、CUDA、AMX 和模型环境，按实际情况调整模型路径和结果目录。默认本地端口为 30011。
 
 ```bash
 export MODEL_PATH=/path/to/DeepSeek-V4-Flash-0731
 export LAB=/tmp/scoutindex-g
-export D_GPUS=4,5,6,7
+echo "${CUDA_VISIBLE_DEVICES:?请在 gpuq 四卡作业内运行}"
 export FAKE_PORT=30011
 export G=benchmark/kernels/scoutindex_p1_g.py
 mkdir -p "$LAB"
@@ -19,7 +19,9 @@ git branch --show-current
 git log -1 --oneline
 ```
 
-确保四张卡空闲，NUMA 映射与上轮一致。每个 NUMA 节点要能供两个 rank 分别使用 20 个物理核。先检查启动命令，再开始复测。
+阶段 G 和 [PD Decode 启动脚本](launch_scoutindex_p0.sh) 都直接沿用 `CUDA_VISIBLE_DEVICES` 的原始顺序，忽略旧的 `D_GPUS` 和 `DECODE_GPUS`。要求四个互异的数字编号或四个互异的完整 GPU UUID。缺失、重复或格式错误时，脚本会在启动服务前退出。不要在作业内重写 gpuq 下发的值。
+
+按分配顺序核对 NUMA 映射。默认每个 NUMA 节点供两个 rank 分别使用 20 个物理核。若实际拓扑不同，直接用 Python 程序传入对应的 `--node-map`。先用 `DRY_RUN=1` 检查启动命令，再开始复测。
 
 ```bash
 DRY_RUN=1 bash benchmark/kernels/run_scoutindex_g.sh
@@ -28,18 +30,23 @@ bash benchmark/kernels/run_scoutindex_g.sh
 
 默认依次运行 `p0`、`p1`。每组使用一个新 D 服务，结束后脚本只关闭自己启动的服务进程组。每组 3 个 BS × 3 轮，合计 18 轮。脚本输出新建的 `$LAB/p1-G-XXXXXXXX` 目录。首看该目录下的 **comparison.csv**，再看各组的 `peaks.txt`、`groups.csv` 与 `trials.csv`。无需复制原始四份 rank 日志。
 
+若只需核对选卡和预取开关，可在无 GPU 的主机上运行 `python benchmark/kernels/test_scoutindex_gpuq.py`。该测试使用模拟服务，不加载模型。
+
 | 固定项 | 设置 |
 | --- | --- |
 | 输入 / 输出 | 32768 / 512，单波请求，1 组共享前缀 32512，后缀 256 |
 | BS / cap / extra slots | 96、256、288 / 290 / 64 |
 | 线程 / NUMA | 每 rank 20，0,0,1,1，固定物理核 |
 | 缓存 | shared，target 和 min 均为 36864，page 256，FP8 E4M3，显存比例 0.8，D 不传 SWA 比例 |
-| 评分 | 首层 CSA 在 GPU，其后 20 层由 CPU 评分，AMX、batch、AVX-512 Top-K、KV 预取均开启 |
+| 评分 | 首层 CSA 在 GPU，其后 20 层由 CPU 评分，AMX、batch、AVX-512 Top-K 开启 |
+| C4 KV 预取 | 所有组默认关闭，保留正常 KV 换入 |
 | 测量 | 主对比仅开 scheduler，每组从 11000 开始按相同顺序递增，逐轮配对 |
 
 ## 2. 开关和分组
 
-所有新增开关在服务端默认关闭。脚本会清理继承的相关环境变量，再按选定的 `--variant` 明确写入 D 的环境。改变开关后需要重启 D 并重新捕获图。每组的 `plan.json` 保存实际环境与命令。
+阶段 G 会清理继承的相关环境变量，再按 `--variant` 和 `--kv-prefetch` 写入 D 的环境。仅在需要复现预取开启的配置时，给 Python 程序传入 `--kv-prefetch 1`。对比历史数据前，核对两组 `plan.json` 或 `groups.csv` 中的 `kv_prefetch` 是否一致。改变开关后需要重启 D 并重新捕获图。
+
+真实 PD 部署下，`launch_scoutindex_p0.sh` 默认关闭 C4 KV 预取，可在该命令前加 `SGLANG_DSV4_C4_KV_PREFETCH=1` 显式开启。Prefill 保持原启动命令，即使继承该变量也不会创建 C4 预取流或分配对应的缓冲区。
 
 | 组 | 开启的优化 | 适用范围 |
 | --- | --- | --- |
@@ -81,13 +88,13 @@ bash benchmark/kernels/run_scoutindex_g.sh p0 local cpu p1
 - `score_ms` 是各 rank 评分总时长的中位数，`max_rank_score_ms` 取最大值。融合打包后部分原本在评分计时之外的工作移入评分区间。跨版本优先看 `max_rank_service_ms`、`service_spread_ms`、`sum_layer_max_gap_ms` 和 `period_ms`。
 - `gpu_predict_ms` 与 `gpu_index_compress_ms` 已包含在 `gpu_csa_attn_ms` 内。`gpu_boundary_ms` 包含归一化和部分通信。`gpu_mlp_ms` 覆盖 MLP 调用。CPU 和 GPU 时间有重叠，不能将各项相加估算可回收步时。
 
-可单独检查关闭 KV 预取的影响，仍然只跑 G。保留相同档位与 seed 顺序以便配对。
+可单独检查开启 KV 预取的影响，仍然只跑 G。保留相同档位与 seed 顺序以便配对。
 
 ```bash
 (
   set -eu
   run="$(mktemp -d "$LAB/prefetch-G-XXXXXXXX")"
-  for pf in 1 0
+  for pf in 0 1
   do
     python "$G" run G --variant p1 --out "$run/pf-$pf" --kv-prefetch "$pf" \
       --cap 290 --bs 288 --ol 512 --repeat 3 --seed 11000 --trace scheduler

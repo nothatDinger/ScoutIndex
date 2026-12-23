@@ -15,6 +15,11 @@ def _is_pd_prefill() -> bool:
     )
 
 
+def c4_kv_prefetch_enabled() -> bool:
+    """Do not allocate C4 prefetch resources on a PD prefill worker."""
+    return not _is_pd_prefill() and envs.SGLANG_DSV4_C4_KV_PREFETCH.get()
+
+
 def index_numa_nodes() -> str | None:
     nodes = envs.SGLANG_DSV4_CPU_INDEXER_NUMA_NODES.get()
     return None if nodes and _is_pd_prefill() else nodes

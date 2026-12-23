@@ -104,10 +104,24 @@ def d_env(a, folder):
     return env
 
 
+def allocation() -> str:
+    """Keep gpuq's physical mask and rank order. Never infer or renumber IDs."""
+    mask = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+    ids = mask.split(",")
+    numeric = all(re.fullmatch(r"0|[1-9][0-9]*", x) for x in ids)
+    uuids = all(
+        re.fullmatch(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", x)
+        for x in ids
+    )
+    if not (numeric or uuids) or len(ids) != 4 or len({x.lower() for x in ids}) != 4:
+        raise ValueError("Expected four distinct GPUs in gpuq's CUDA_VISIBLE_DEVICES")
+    return mask
+
+
 def servers(a):
     port = int(os.getenv("FAKE_PORT", "30011"))
     url = f"http://{HOST}:{port}"
-    env = {"CUDA_VISIBLE_DEVICES": os.getenv("D_GPUS", "4,5,6,7")}
+    env = {"CUDA_VISIBLE_DEVICES": allocation()}
     args = [
         PY,
         "-m",
@@ -252,9 +266,8 @@ def make_plan(a):
 def preflight(services):
     ports = set()
     for spec in services:
-        ids = spec["env"]["CUDA_VISIBLE_DEVICES"].split(",")
-        if len(set(ids)) != 4 or len(ids) != 4 or any(not s.isdigit() for s in ids):
-            raise ValueError("D_GPUS needs four distinct numeric IDs")
+        if spec["env"]["CUDA_VISIBLE_DEVICES"] != allocation():
+            raise ValueError("GPU allocation changed before launch")
         port = spec["port"]
         if not 0 < port < 65536 or port in ports:
             raise ValueError(f"Invalid or duplicate port {port}")
@@ -826,7 +839,13 @@ def options():
     s.add_argument("--model", default=os.getenv("MODEL_PATH"))
     s.add_argument("--out", required=True, type=Path, help="new output directory")
     s.add_argument("--variant", choices=VARIANTS, required=True)
-    s.add_argument("--kv-prefetch", type=int, choices=[0, 1], default=1)
+    s.add_argument(
+        "--kv-prefetch",
+        type=int,
+        choices=[0, 1],
+        default=0,
+        help="Enable C4 KV prefetch on Decode for comparison (default: off)",
+    )
     s.add_argument(
         "--model-timing", action="store_true", help="extra GPU markers, diagnostic only"
     )
@@ -900,7 +919,7 @@ def main():
         raise ValueError("Run from the SGLang repository root")
     flags = Path("python/sglang/srt/environ.py").read_text()
     if "SGLANG_DSV4_C4_LOCAL_PREDICTION" not in flags:
-        raise ValueError("Use the scoutindex-amx branch with the ScoutIndex P1 changes")
+        raise ValueError("This checkout lacks the ScoutIndex P1 changes")
     preflight(plan["services"])
     a.out.mkdir(parents=True, exist_ok=False)
     dump(a.out / "plan.json", plan)

@@ -48,6 +48,7 @@ else:
 
 from sglang.srt.configs.model_config import dsa_layer_skips_topk, is_deepseek_dsa
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsv4.decode_config import c4_kv_prefetch_enabled
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -774,7 +775,7 @@ class HiSparseCoordinator:
         self.c4_prefetch_stream = None
         if (
             self.is_dsv4_hisparse
-            and envs.SGLANG_DSV4_C4_KV_PREFETCH.get()
+            and c4_kv_prefetch_enabled()
             and is_cuda()
             and not _is_hip
             and not self.skip_io

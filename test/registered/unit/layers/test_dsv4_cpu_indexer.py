@@ -269,11 +269,13 @@ class TestC4CPUIndexer(unittest.TestCase):
         from sglang.srt.layers.attention.dsv4.decode_config import (
             C4DecodeOptions,
             c4_decode_options,
+            c4_kv_prefetch_enabled,
         )
         from sglang.srt.runtime_context import get_context
 
         with (
             envs.SGLANG_DSV4_C4_LOCAL_PREDICTION.override(True),
+            envs.SGLANG_DSV4_C4_KV_PREFETCH.override(True),
             envs.SGLANG_DSV4_C4_MODEL_TIMING.override(True),
             envs.SGLANG_DSV4_C4_TIMING_DIR.override("/unused"),
             envs.SGLANG_DSV4_CPU_INDEXER_SHORT_LUT.override(True),
@@ -282,8 +284,12 @@ class TestC4CPUIndexer(unittest.TestCase):
         ):
             with get_context().override_server_args(disaggregation_mode="prefill"):
                 self.assertEqual(c4_decode_options(), C4DecodeOptions())
+                self.assertFalse(c4_kv_prefetch_enabled())
             with get_context().override_server_args(disaggregation_mode="decode"):
                 self.assertTrue(all(c4_decode_options()))
+                self.assertTrue(c4_kv_prefetch_enabled())
+                with envs.SGLANG_DSV4_C4_KV_PREFETCH.override(False):
+                    self.assertFalse(c4_kv_prefetch_enabled())
                 with envs.SGLANG_DSV4_C4_TIMING_DIR.override(None):
                     self.assertFalse(c4_decode_options().model_timing)
 
