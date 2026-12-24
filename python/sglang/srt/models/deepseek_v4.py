@@ -70,7 +70,10 @@ from sglang.srt.layers.attention.dsa.utils import (
     is_dsa_enable_prefill_cp,
 )
 from sglang.srt.layers.attention.dsv4.compressor import Compressor
-from sglang.srt.layers.attention.dsv4.decode_config import c4_decode_options
+from sglang.srt.layers.attention.dsv4.decode_config import (
+    c4_decode_options,
+    c4_layer_ahead_enabled,
+)
 from sglang.srt.layers.attention.dsv4.dsv41_sparse import (
     DeepseekV41Compressor,
     DeepseekV41Indexer,
@@ -4179,7 +4182,7 @@ class DeepseekV4Model(nn.Module):
             if _is_cuda
             else None,
         )
-        if envs.SGLANG_INDEX_LAYER_AHEAD.get():
+        if c4_layer_ahead_enabled():
             from sglang.srt.layers.attention.dsv4.cpu_indexer import (
                 link_index_prediction_layers,
             )

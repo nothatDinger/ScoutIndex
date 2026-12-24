@@ -2,7 +2,9 @@
 
 适用于包含 P1 优化的 ScoutIndex，P0 基线提交为 `08045dafc4`，P1 优化提交为 `62e94b099b`。两组在同一份代码上切换开关，无需切换提交。仅运行 DeepSeek-V4-Flash-0731 的 TP4 Decode，传输后端为 `fake`，客户端使用 `--fake-prefill`。脚本不会启动、重启或连接 Prefill、Router。现有 PD Prefill 启动参数保持原样。
 
-本分支的阶段 G 和 PD Decode 脚本都固定使用 `SGLANG_INDEX_LAYER_AHEAD=0` 和 `SGLANG_DSV4_C4_INDEX_GRAPH_MODE=in_graph`。每层 CSA 用本层的归一化 Q-LoRA 和输入计算索引 Q 与权重。首层在 GPU 评分，后续层通过独立流异步复制当前 Q 和权重，同时写入本层 K。GPU 在图内等待 CPU 返回历史 Top-K，再合并本步新写入的槽位。CPU 等待当前 Q、GPU 等待评分的时间可能增加。与旧版跨层预测比较时，Top-K 和缓存命中率也可能不同。
+要测取消跨层预测的性能代价，请使用[阶段 G Layer-ahead 配对测试](scoutindex_g_ab.md)。本文的 P0/P1 分组用于拆分优化收益。
+
+本分支的阶段 G 和 PD Decode 脚本默认使用 `SGLANG_INDEX_LAYER_AHEAD=0` 和 `SGLANG_DSV4_C4_INDEX_GRAPH_MODE=in_graph`。阶段 G 单组程序可用 `--layer-ahead 1` 启用跨层预测，保持双 socket NUMA 绑核。默认每层 CSA 用本层的归一化 Q-LoRA 和输入计算索引 Q 与权重。首层在 GPU 评分，后续层通过独立流异步复制当前 Q 和权重，同时写入本层 K。GPU 在图内等待 CPU 返回历史 Top-K，再合并本步新写入的槽位。CPU 等待当前 Q、GPU 等待评分的时间可能增加。与旧版跨层预测比较时，Top-K 和缓存命中率也可能不同。
 
 本轮先回答两个问题。固定真实 Decode BS 后，P1 是否降低稳定步时和 TPOT？如果 CPU 服务时间缩短，节省的时间是否体现在吞吐上？固定上限 290、最高测试档 288 的结果不能证明最大并发已经提升。
 

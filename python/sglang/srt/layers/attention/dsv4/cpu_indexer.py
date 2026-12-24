@@ -29,6 +29,7 @@ from sglang.srt.layers.attention.dsv4.cpu_numa import (
 from sglang.srt.layers.attention.dsv4.decode_config import (
     C4DecodeOptions,
     c4_decode_options,
+    c4_layer_ahead_enabled,
     c4_timing_dir,
 )
 from sglang.srt.layers.attention.dsv4.row_shard import RowShard
@@ -351,7 +352,7 @@ class CPUDecodeIndexer:
         self.use_avx512_topk = use_avx512_topk
         self.use_batch = use_batch
         self.page_size = page_size
-        self.layer_ahead = envs.SGLANG_INDEX_LAYER_AHEAD.get()
+        self.layer_ahead = c4_layer_ahead_enabled()
         self.ahead_scoring = envs.SGLANG_DEBUG_INDEX_AHEAD_SCORING.get()
         if self.ahead_scoring == "auto":
             self.ahead_scoring = default_ahead_scoring

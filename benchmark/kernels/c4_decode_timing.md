@@ -17,8 +17,9 @@ for this check. C4 KV prefetch defaults to off. Set
 
 With `--disaggregation-mode prefill`, the SWA planner keeps the original
 model-provided ratio and honors explicit overrides. The worker ignores
-the C4 KV prefetch flag, NUMA node map, scheduler log directory and layer
-timing directory even if it inherits them from the environment. Standalone
+the C4 layer-ahead and GPU-first settings, KV prefetch flag, NUMA node map,
+scheduler log directory and layer timing directory even if inherited. The
+first CSA reserves no extra GPU index storage on PD prefill. Standalone
 servers retain the same decode options as PD decode workers.
 
 ## Place CPU scoring and Index K on two sockets
@@ -106,7 +107,7 @@ export SGLANG_DSV4_C4_INDEX_GRAPH_MODE=in_graph
 export SGLANG_DSV4_CPU_INDEXER_THREADS=11
 ```
 
-Each CSA computes Q and weights from its own input. The copy stream transfers them to the CPU while the GPU writes compressed keys. The GPU waits for the CPU in the tail merge kernel. To compare against per-CSA host callbacks, unset `SGLANG_DSV4_CPU_INDEXER_NUMA_NODES` and set `SGLANG_DSV4_C4_INDEX_GRAPH_MODE=baseline`. To reproduce the old approximate schedule with a manual launch, set `SGLANG_INDEX_LAYER_AHEAD=1`. The ScoutIndex launchers always set it to 0.
+Each CSA computes Q and weights from its own input. The copy stream transfers them to the CPU while the GPU writes compressed keys. The GPU waits for the CPU in the tail merge kernel. To compare against per-CSA host callbacks, unset `SGLANG_DSV4_CPU_INDEXER_NUMA_NODES` and set `SGLANG_DSV4_C4_INDEX_GRAPH_MODE=baseline`. To reproduce the old approximate schedule with a manual launch, set `SGLANG_INDEX_LAYER_AHEAD=1`. The Stage G runner accepts `--layer-ahead 0` (default) or `--layer-ahead 1`. The [paired benchmark](scoutindex_g_ab.md) keeps TP4, NUMA placement and in-graph scoring fixed across both runs. Sampled breakable graphs report `graph_breaks` and `graph_segments` for the whole captured bucket.
 
 ```bash
 python benchmark/kernels/analyze_c4_timing.py /tmp/c4-gpu /tmp/c4-ingraph --tp 4 --bs 32

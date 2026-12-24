@@ -15,10 +15,15 @@ def _is_pd_prefill() -> bool:
     )
 
 
+def c4_layer_ahead_enabled() -> bool:
+    return not _is_pd_prefill() and envs.SGLANG_INDEX_LAYER_AHEAD.get()
+
+
 def c4_in_graph_enabled() -> bool:
-    """The mailbox schedule is independent of the source of the query."""
+    """Gate the Decode mailbox and its GPU pool budget for either Q source."""
     return (
-        envs.SGLANG_DSV4_C4_INDEX_GRAPH_MODE.get() == "in_graph"
+        not _is_pd_prefill()
+        and envs.SGLANG_DSV4_C4_INDEX_GRAPH_MODE.get() == "in_graph"
         and envs.SGLANG_DEBUG_INDEX_AHEAD_SCORING.get() in ("auto", "target_main")
     )
 

@@ -36,9 +36,11 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4IndexerPool,
     DeepSeekV4LayerItem,
     DeepSeekV4TokenToKVPool,
+    use_first_csa_gpu,
 )
 from sglang.srt.model_executor.cuda_graph_config import Backend, CudaGraphConfig
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     breakable_cuda_graph as bcg,
 )
@@ -160,6 +162,8 @@ class TestC4CPUIndexer(unittest.TestCase):
             envs.SGLANG_DSV4_CPU_INDEXER_PIN_CORES.override(True),
             envs.SGLANG_DSV4_CPU_INDEXER_THREADS.override(1),
             envs.SGLANG_INDEX_LAYER_AHEAD.override(False),
+            envs.SGLANG_DSV4_C4_INDEX_GRAPH_MODE.override("in_graph"),
+            envs.SGLANG_DSV4_C4_FIRST_CSA_GPU.override(True),
             envs.SGLANG_DSV4_C4_TIMING_DIR.override("/unused"),
             patch.object(cpu_numa, "_placement") as resolve,
             patch.object(
@@ -172,7 +176,7 @@ class TestC4CPUIndexer(unittest.TestCase):
         ):
             # An existing prefill host pool must retain its original allocator,
             # even when the inherited decode map cannot be used by this rank.
-            DeepSeekV4IndexerPool(
+            pool = DeepSeekV4IndexerPool(
                 256,
                 64,
                 torch.uint8,
@@ -183,6 +187,8 @@ class TestC4CPUIndexer(unittest.TestCase):
                 use_fp4_indexer=False,
                 offload_to_cpu=True,
             )
+            self.assertEqual(pool.gpu_prefix, 0)
+            self.assertEqual(len(pool.host_buffers), 1)
             self.assertNotIn("placement", allocate.call_args.kwargs)
             indexer = CPUDecodeIndexer(64)
             self.assertEqual(indexer.num_threads, 1)
@@ -191,6 +197,33 @@ class TestC4CPUIndexer(unittest.TestCase):
             )
             indexer.mark_gpu_first_done()
             resolve.assert_not_called()
+
+    def test_pd_first_csa_pool_and_query_source_follow_role(self):
+        from sglang.srt.layers.attention.dsv4.decode_config import (
+            c4_in_graph_enabled,
+            c4_layer_ahead_enabled,
+        )
+        from sglang.srt.runtime_context import get_context
+
+        for ahead in (False, True):
+            with (
+                self.subTest(ahead=ahead),
+                envs.SGLANG_INDEX_LAYER_AHEAD.override(ahead),
+                envs.SGLANG_DSV4_CPU_INDEXER_NUMA_NODES.override(None),
+                envs.SGLANG_DEBUG_INDEX_AHEAD_SCORING.override("target_main"),
+                envs.SGLANG_DSV4_C4_INDEX_GRAPH_MODE.override("in_graph"),
+                envs.SGLANG_DSV4_C4_FIRST_CSA_GPU.override(True),
+                patch("sglang.srt.mem_cache.deepseek_v4_memory_pool._is_hip", False),
+            ):
+                for role in ("decode", "prefill", "decode"):
+                    with get_context().override_server_args(disaggregation_mode=role):
+                        decode = role == "decode"
+                        self.assertEqual(c4_in_graph_enabled(), decode)
+                        self.assertEqual(use_first_csa_gpu("cuda"), decode)
+                        self.assertEqual(c4_layer_ahead_enabled(), decode and ahead)
+                        self.assertEqual(
+                            CPUDecodeIndexer(64).layer_ahead, decode and ahead
+                        )
 
     @unittest.skipUnless(hasattr(os, "sched_getaffinity"), "Linux affinity")
     def test_numa_mapping_first_touch_and_registration_lifetime(self):
@@ -2798,7 +2831,7 @@ class TestC4CPUIndexer(unittest.TestCase):
     def test_in_graph_21_csa_uses_three_breaks_and_reports_timing(self):
         self._check_in_graph_21_csa(gpu_first=False)
 
-    def test_in_graph_gpu_first_uses_two_breaks_and_reports_timing(self):
+    def test_in_graph_gpu_first_uses_one_break_and_reports_timing(self):
         self._check_in_graph_21_csa(gpu_first=True)
 
     def test_in_graph_prefetch_preserves_both_graph_schedules(self):
@@ -3190,8 +3223,10 @@ class TestC4CPUIndexer(unittest.TestCase):
                 patch.object(c4_timing, "_event", _FakeEvent),
             ):
                 probe = c4_timing.C4Timing(tmp, 5, 0)
-                wrapper = SimpleNamespace(replay=lambda key, fb: graph.replay())
-                key = SimpleNamespace(size=1)
+                key = ShapeKey(size=1)
+                wrapper = SimpleNamespace(
+                    replay=lambda key, fb: graph.replay(), _graphs={key: graph}
+                )
                 for base, length in ((5, 64), (10, 0)):
                     inputs.zero_()
                     inputs[..., 0] = 1
@@ -3213,6 +3248,8 @@ class TestC4CPUIndexer(unittest.TestCase):
                 self.assertEqual(len(samples), 2)
                 for sample, slots in zip(samples, (64, 0), strict=True):
                     self.assertEqual(len(sample["layers"]), count)
+                    self.assertEqual(sample["graph_breaks"], 3 - 2 * int(gpu_first))
+                    self.assertEqual(sample["graph_segments"], 4 - 2 * int(gpu_first))
                     self.assertIn("observed_cpus", sample)
                     self.assertGreaterEqual(sample["worker_idle_wait_ms"], 0)
                     self.assertGreaterEqual(sample["previous_step_wait_ms"], 0)

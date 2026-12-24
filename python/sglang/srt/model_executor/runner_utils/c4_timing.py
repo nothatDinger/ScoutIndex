@@ -206,6 +206,14 @@ class C4Timing:
             self.probe_end.record()
         finally:
             current_c4_sample.reset(token)
+        # Inspect the captured bucket after recording the probe end. These
+        # are host callbacks in the entire graph, excluding in-kernel waits.
+        graphs = getattr(backend, "_graphs", None)
+        graph = graphs.get(key) if isinstance(graphs, dict) else None
+        if hasattr(graph, "_break_fns") and hasattr(graph, "_segments"):
+            self.details.update(
+                graph_breaks=len(graph._break_fns), graph_segments=len(graph._segments)
+            )
         self.pending = {
             "rank": self.rank,
             "time_ns": probe_time_ns,
