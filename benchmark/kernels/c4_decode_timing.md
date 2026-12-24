@@ -43,7 +43,7 @@ selects the physical cores available per node-local peer, capped by the
 shared cgroup CPU quota per rank. Explicit thread counts must fit. Reserve
 cores for prefill and communication.
 
-This opt-in path targets the layer-ahead in-graph mailbox. It binds the
+This opt-in path targets the in-graph mailbox. It binds the
 host index mapping before first touch and CUDA registration. If `mbind`
 is unavailable it warns and uses local first touch. Check the logged PID
 and first host Index K address in `/proc/PID/numa_maps` and the sampled
@@ -94,25 +94,25 @@ export SGLANG_DISABLE_DSV4_C4_INDEX_OFFLOAD=1
 export SGLANG_INDEX_LAYER_AHEAD=0
 ```
 
-For CPU scoring with zero-break in-graph handoffs (the CUDA default; use `SGLANG_DSV4_C4_INDEX_GRAPH_MODE=fused` to compare against per-CSA host callbacks), use the same launch command with these variables. Set the thread count to the budget used in your reference run.
+For CPU scoring with the current layer's query and in-graph handoffs on CUDA, use the same launch command with these variables. Set the thread count to the budget used in your reference run.
 
 ```bash
 export SGLANG_DSV4_C4_TIMING_DIR=/tmp/c4-ingraph
 export SGLANG_DSV4_C4_TIMING_EVERY=37
 export SGLANG_DISABLE_DSV4_C4_INDEX_OFFLOAD=0
-export SGLANG_INDEX_LAYER_AHEAD=1
+export SGLANG_INDEX_LAYER_AHEAD=0
 export SGLANG_DEBUG_INDEX_AHEAD_SCORING=target_main
 export SGLANG_DSV4_C4_INDEX_GRAPH_MODE=in_graph
 export SGLANG_DSV4_CPU_INDEXER_THREADS=11
 ```
 
-The optional third run uses CPU scoring with each layer's own Q. Unset `SGLANG_DSV4_CPU_INDEXER_NUMA_NODES`, set `SGLANG_INDEX_LAYER_AHEAD=0`, `SGLANG_DSV4_C4_INDEX_GRAPH_MODE=baseline` and use a third timing directory. Predicted queries can change Top-K, cache hits and outputs. The two primary runs measure the total change in execution path.
+Each CSA computes Q and weights from its own input. The copy stream transfers them to the CPU while the GPU writes compressed keys. The GPU waits for the CPU in the tail merge kernel. To compare against per-CSA host callbacks, unset `SGLANG_DSV4_CPU_INDEXER_NUMA_NODES` and set `SGLANG_DSV4_C4_INDEX_GRAPH_MODE=baseline`. To reproduce the old approximate schedule with a manual launch, set `SGLANG_INDEX_LAYER_AHEAD=1`. The ScoutIndex launchers always set it to 0.
 
 ```bash
 python benchmark/kernels/analyze_c4_timing.py /tmp/c4-gpu /tmp/c4-ingraph --tp 4 --bs 32
 ```
 
-The analyzer needs only Python 3.10+. It joins ranks by forward ID within each run, excludes incomplete rank sets and skips the first three aligned samples. Check the sequence length ranges and sample counts. For a short smoke test use `--skip 0`. An `in_graph` or `fused` run with 21 local CSAs should report 20 predictions and 20 staged next transfers (`in_graph` records hardware `%globaltimer` intervals for the 20 predicted CSAs inside the single captured graph segment without extra graph breaks). Unset `SGLANG_DSV4_C4_TIMING_DIR` to disable sampling. Repeat clean runs with sampling off for throughput claims.
+The analyzer needs only Python 3.10+. It joins ranks by forward ID within each run, excludes incomplete rank sets and skips the first three aligned samples. Check the sequence length ranges and sample counts. For a short smoke test use `--skip 0`. With 21 local CSAs, expect zero predictions and zero next-layer transfers. The last 20 CSAs each publish their own Q and wait for history inside a single captured segment. Unset `SGLANG_DSV4_C4_TIMING_DIR` to disable sampling. Repeat clean runs with sampling off for throughput claims.
 
 ## Read the results
 
@@ -120,7 +120,7 @@ The sampler uses three consecutive decode forwards of the same batch and bucket 
 
 - `period_ms` measures the interval between the first and second graph completions on the main stream. It includes work between replays. Compare its mean across runs for the steady decode difference.
 - `graph_ms` brackets the second graph replay. `probe_ms` brackets the third with layer probes enabled. Check `probe_minus_graph_ms` across many samples for measurement perturbation. Adjacent steps can have different real work.
-- For predicted in-graph layers, `gap_ms` measures CTA 0 waiting for the mailbox inside the merge kernel. It excludes earlier dependencies such as the Q copy join. For host callbacks, it spans the main-stream marker after submitting the current key writer to the marker immediately before the Top-K H2D copy, including host scheduling and any late work before submission. `first_gap_ms` isolates the first local CPU CSA when it uses a callback.
+- For mailbox layers, `gap_ms` measures CTA 0 waiting for the mailbox inside the merge kernel. It excludes earlier dependencies such as the Q copy join. For host callbacks, it spans the main-stream marker after submitting the current key writer to the marker immediately before the Top-K H2D copy, including host scheduling and any late work before submission. `first_gap_ms` isolates the first local CPU CSA when it uses a callback.
 - `preceding_ms` runs from the previous Top-K copy completion (or metadata readiness for the first CSA) to the current writer marker. It can include graph launches, TP AllGather, KV swap-in, model computation and waits. The extra in-graph stage markers break out the gather, prefetch join and swap. `prepare_gap_ms` brackets the once-per-step metadata callback on the main stream.
 - `head_ms` and `tail_ms` cover the beginning of replay up to the metadata callback and the end of replay after the last Top-K copy. Check each rank's raw record with `probe_ms ≈ head_ms + prepare_gap_ms + sum(preceding_ms + gap_ms + h2d_ms) + tail_ms`. This identity applies before taking medians.
 - `d2h_ms` brackets Q and weight copies on the side stream after its dependency. `h2d_ms` brackets the local Top-K copy on the main stream. Both may include host submission delays. `next_stage_ms` measures the host work before scoring in the Top-K callback, including submission of the next query in fused mode.
@@ -141,9 +141,9 @@ Use the CPU launch settings above with `SGLANG_DSV4_CPU_INDEXER_AMX=1`, `SGLANG_
 | P1-2 | 0 | 0 | 1 |
 | Combined | 1 | 1 | 1 |
 
-- **P0-2** uses the historical cutoff and its output slot for a single live key when the compressed length exceeds K and K is at least two. The score mailbox keeps its original capacity for multiple writes. Check the compact row count in the analyzer. K=512 needs two historical floats for the single-key comparison. `h2d_ms` for predicted layers includes the GPU tail merge.
-- **P1-1** keeps the first local CSA's complete Index-K and scales in GPU memory. Each rank budgets one layer, approximately 33 bytes per full token for FP8 or 17 for FP4, plus page padding. Attention KV still uses HiSparse. With 21 CSAs, expect 1 host break, 2 graph segments and 20 CPU predictions (the metadata break also kicks the mailbox worker so the entire model forward runs in one graph segment). The first GPU segment spans chain launch through the first GPU Top-K, including intervening work. It is already included in `preceding_ms`. Check `first_gpu_segment_ms`, the next CSA's `gap_ms`, the new cache capacity and the steady-state period. Verify retrieval quality because the GPU scorer may rank nearly equal keys differently.
-- **P1-2** warms the next CSA's attention KV on a separate stream. Stable history beyond the hot buffer can be fetched as soon as the local CPU Top-K is published. With row sharding, each rank can prefetch its own rows (8 of 32 at TP4). The final swap uses the merged, gathered Top-K and resolves the newest slot. In a CUDA trace, look for `c4_stage_prefetch_kernel` followed by a HiSparse swap overlapping the current CSA or intervening HCA. The extra cache lookup, speculative transfers and stream join can cost more than they hide. The exposed join is included in the following `preceding_ms` or `tail_ms` and reported separately as `prefetch_join_ms`. Compare `period_ms` and clean throughput.
+- **P0-2** uses the historical cutoff and its output slot for a single live key when the compressed length exceeds K and K is at least two. The score mailbox keeps its original capacity for multiple writes. Check the compact row count in the analyzer. K=512 needs two historical floats for the single-key comparison. `h2d_ms` for mailbox layers includes the GPU tail merge.
+- **P1-1** keeps the first local CSA's complete Index-K and scales in GPU memory. Each rank budgets one layer, approximately 33 bytes per full token for FP8 or 17 for FP4, plus page padding. Attention KV still uses HiSparse. With 21 CSAs, expect 1 host break, 2 graph segments and 20 CPU-scored queries (the metadata break also kicks the mailbox worker so the entire model forward runs in one graph segment). The first GPU segment spans chain launch through the first GPU Top-K, including intervening work. It is already included in `preceding_ms`. Check `first_gpu_segment_ms`, the next CSA's `gap_ms`, the new cache capacity and the steady-state period. Verify retrieval quality because the GPU scorer may rank nearly equal keys differently.
+- **P1-2** warms the current CSA's attention KV on a separate stream. Stable history beyond the hot buffer can be fetched as soon as the local CPU Top-K is published. With row sharding, each rank can prefetch its own rows (8 of 32 at TP4). The final swap uses the merged, gathered Top-K and resolves the newest slot. In a CUDA trace, look for `c4_stage_prefetch_kernel` followed by a HiSparse swap before the final swap of the same CSA. The extra cache lookup, speculative transfers and stream join can cost more than they hide. The exposed join is included in the following `preceding_ms` or `tail_ms` and reported separately as `prefetch_join_ms`. Compare `period_ms` and clean throughput.
 
 Start with TP4, BS32, 32K input, fixed generated length and continuous decode. Use the same request mix and cache warmth. For prefetch, repeat at a longer context with measurable host misses. Check final Top-K and KV values against the control before comparing timings. Run the CUDA parity and prefetch tests on the target host.
 
@@ -154,7 +154,7 @@ python -m pytest -q test/registered/kernels/ops/kvcache/test_hisparse.py -k dsv4
 
 ## Compare AMX-BF16 and AVX-512 scoring
 
-This optional DeepSeek V4 CPU decode path supports 32 or 64 index heads of dimension 128. It uses 16-key AMX tiles, FP32 accumulation, ReLU and FP32 head weighting. The input layout stays paged FP8 or FP4. Each scoring call packs the query once and unpacks only the current key tiles into BF16 scratch buffers. Existing CPU Top-K selection, TP gathering, prediction and graph scheduling stay in place.
+This optional DeepSeek V4 CPU decode path supports 32 or 64 index heads of dimension 128. It uses 16-key AMX tiles, FP32 accumulation, ReLU and FP32 head weighting. The input layout stays paged FP8 or FP4. Each scoring call packs the query once and unpacks only the current key tiles into BF16 scratch buffers. Existing CPU Top-K selection, TP gathering, query projection and graph scheduling stay in place.
 
 Use a Linux x86-64 host with AMX-TILE, AMX-BF16, AVX512F, AVX512BW, AVX512_BF16 and Linux XTILEDATA permission. Use GCC 12+ or Clang 16+ with OpenMP and an AMX-capable assembler. A virtual machine must expose the CPU features to the guest.
 
@@ -232,14 +232,14 @@ them. Restart Decode after each change to rebuild the captured graphs.
 | `SGLANG_DSV4_CPU_INDEXER_SHORT_LUT` | Use two vector lookups and restore the sign for a sign-symmetric FP8 table. |
 | `SGLANG_DSV4_CPU_INDEXER_PIPELINE` | Alternate two unpack buffers on contiguous K tiles and configure AMX once per worker range. |
 | `SGLANG_DSV4_CPU_INDEXER_FUSED_QUERY` | Pack FP8 Q directly into BF16 and unpack weights in the scoring team. |
-| `SGLANG_DSV4_C4_LOCAL_PREDICTION` | Project the next replicated CSA query on the rank's own rows. Preserve global compressor input and TP gather. |
+| `SGLANG_DSV4_C4_LOCAL_PREDICTION` | Project the current CSA's index Q and weights on the rank's own rows. Preserve global compressor input and TP gather. |
 | `SGLANG_DSV4_C4_MODEL_TIMING` | Add main-stream model probes to a layer trace when `SGLANG_DSV4_C4_TIMING_DIR` is set. |
 
 The CPU switches target FP8 E4M3FN, batched AMX and in-graph mailboxes.
 The general scorer still handles overlapping writes. Check actual
 `short_lut`, `pipelined`, `fused_query` counts and `projection_rows` in
 `analyze_c4_timing.py`. At TP4 a 288-row graph should project 72 rows per
-rank with local prediction. Compare quality on representative data before
+rank with local projection. Compare quality on representative data before
 rollout because a different GEMM row count can affect rounding.
 
 Use `max_rank_service_ms` for CPU comparisons. Fused query moves work
@@ -249,7 +249,7 @@ reduced per step before calculating percentiles.
 
 The optional model trace records layer IDs, compression ratios, attention,
 MLP and surrounding boundary intervals in `model_layers`. Boundaries include
-normalization and communication. Prediction and index compression are
+normalization and communication. Index query projection and compression are
 nested inside CSA attention. The marker kernels run on every replay even
 when they skip timestamp writes. Disable model and layer timing for final
 scheduler throughput and step comparisons.

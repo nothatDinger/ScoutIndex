@@ -78,7 +78,7 @@ def d_env(a, folder):
     env = {
         "SGLANG_AUTO_NUMA_BIND": "0",
         "SGLANG_DISABLE_DSV4_C4_INDEX_OFFLOAD": "0",
-        "SGLANG_INDEX_LAYER_AHEAD": "1",
+        "SGLANG_INDEX_LAYER_AHEAD": "0",
         "SGLANG_DEBUG_INDEX_AHEAD_SCORING": "target_main",
         "SGLANG_DSV4_C4_INDEX_GRAPH_MODE": "in_graph",
         "SGLANG_DSV4_C4_FIRST_CSA_GPU": "1",
@@ -591,13 +591,24 @@ def check_layers(analyzer, root, plan, bs):
         for r in group
     ):
         raise ValueError("Expected Flash with 21 CSA layers and the first on GPU")
+    # Preserve reporting for older, explicitly layer-ahead plans.
+    ahead = plan["services"][0]["env"]["SGLANG_INDEX_LAYER_AHEAD"] == "1"
+    if any(
+        layer["predicted"] != (ahead and i > 0)
+        or layer["staged_next"] != (ahead and i < 20)
+        for group in groups
+        for row in group
+        for i, layer in enumerate(row["layers"])
+    ):
+        raise ValueError("Unexpected C4 query schedule")
+    marker = "predict_ms" if ahead else "index_query_ms"
     if plan["model_timing"] and any(
         not r.get("model_layers")
-        or sum("predict_ms" in layer for layer in r["model_layers"]) != 20
+        or sum(marker in layer for layer in r["model_layers"]) != 20
         for group in groups
         for r in group
     ):
-        raise ValueError("Missing GPU model markers or incomplete prediction coverage")
+        raise ValueError("Missing GPU model markers or incomplete query coverage")
     if any(not layer.get("amx") for _, layer in scored):
         raise ValueError("AMX fallback detected, inspect layers.txt")
     for flag in ("short_lut", "pipelined", "fused_query"):

@@ -2,6 +2,8 @@
 
 适用于包含 P1 优化的 ScoutIndex，P0 基线提交为 `08045dafc4`，P1 优化提交为 `62e94b099b`。两组在同一份代码上切换开关，无需切换提交。仅运行 DeepSeek-V4-Flash-0731 的 TP4 Decode，传输后端为 `fake`，客户端使用 `--fake-prefill`。脚本不会启动、重启或连接 Prefill、Router。现有 PD Prefill 启动参数保持原样。
 
+本分支的阶段 G 和 PD Decode 脚本都固定使用 `SGLANG_INDEX_LAYER_AHEAD=0` 和 `SGLANG_DSV4_C4_INDEX_GRAPH_MODE=in_graph`。每层 CSA 用本层的归一化 Q-LoRA 和输入计算索引 Q 与权重。首层在 GPU 评分，后续层通过独立流异步复制当前 Q 和权重，同时写入本层 K。GPU 在图内等待 CPU 返回历史 Top-K，再合并本步新写入的槽位。CPU 等待当前 Q、GPU 等待评分的时间可能增加。与旧版跨层预测比较时，Top-K 和缓存命中率也可能不同。
+
 本轮先回答两个问题。固定真实 Decode BS 后，P1 是否降低稳定步时和 TPOT？如果 CPU 服务时间缩短，节省的时间是否体现在吞吐上？固定上限 290、最高测试档 288 的结果不能证明最大并发已经提升。
 
 ## 1. 部署
@@ -51,7 +53,7 @@ bash benchmark/kernels/run_scoutindex_g.sh
 | 组 | 开启的优化 | 适用范围 |
 | --- | --- | --- |
 | `p0` | 四项全部关闭 | 同一提交下的基线 |
-| `local` | `SGLANG_DSV4_C4_LOCAL_PREDICTION` | 在下一层 CSA 的 Q 和权重投影前按 TP 切行，保留全局 K 写入和索引汇合 |
+| `local` | `SGLANG_DSV4_C4_LOCAL_PREDICTION` | 在当前 CSA 的索引 Q-B 和权重投影前按 TP 切行，保留全局 K 写入和索引汇合 |
 | `lut` | `SGLANG_DSV4_CPU_INDEXER_SHORT_LUT` | 对称 FP8 表只查正半表，再恢复符号 |
 | `pipeline` | `SGLANG_DSV4_CPU_INDEXER_PIPELINE` | 连续、干净 K 区间双缓冲，复用 AMX tile 配置 |
 | `fused` | `SGLANG_DSV4_CPU_INDEXER_FUSED_QUERY` | FP8 Q 直接打包为 BF16，权重解包并入评分线程组 |
@@ -83,10 +85,10 @@ bash benchmark/kernels/run_scoutindex_g.sh p0 local cpu p1
 ```
 
 - `groups.csv` 汇总各轮，`trials.csv` 保留单轮 p50、p95 和实际分支命中率。每个 `wave-o512-c288-r*/` 下的 `layers.txt` 给出该轮概要，`gpu_layers.csv` 按模型物理层号列出 GPU 各段计时。
-- 核对每轮的 21 层 CSA、20 次预测和 4 个 rank。288 行图下 P0 每 rank 投影 288 行，P1 为 72 行。以实际 graph bucket 为准，若 bucket 为 290，则四个 rank 分别为 73、73、73、71 行。
-- 日志分析会剔除开头 3 个完整样本。AMX 回退、所启用的 CPU 路径完全未命中、投影行数不符、模型预测计时不全时，该轮标记失败，原因写入 `trials.csv`。若命中率不足 100%，检查脏槽、页面布局与通用路径回退。
+- 核对每轮的 21 层 CSA、0 次预测和 4 个 rank。启用模型计时时，每个 rank 应记录 20 次当前层索引投影（`index_query_ms`），首层 GPU 评分单独计时。288 行图下 P0 每 rank 投影 288 行，P1 为 72 行。以实际 graph bucket 为准，若 bucket 为 290，则四个 rank 分别为 73、73、73、71 行。
+- 日志分析会剔除开头 3 个完整样本。AMX 回退、所启用的 CPU 路径完全未命中、投影行数不符、模型索引投影计时不全时，该轮标记失败，原因写入 `trials.csv`。若命中率不足 100%，检查脏槽、页面布局与通用路径回退。
 - `score_ms` 是各 rank 评分总时长的中位数，`max_rank_score_ms` 取最大值。融合打包后部分原本在评分计时之外的工作移入评分区间。跨版本优先看 `max_rank_service_ms`、`service_spread_ms`、`sum_layer_max_gap_ms` 和 `period_ms`。
-- `gpu_predict_ms` 与 `gpu_index_compress_ms` 已包含在 `gpu_csa_attn_ms` 内。`gpu_boundary_ms` 包含归一化和部分通信。`gpu_mlp_ms` 覆盖 MLP 调用。CPU 和 GPU 时间有重叠，不能将各项相加估算可回收步时。
+- `gpu_index_query_ms` 与 `gpu_index_compress_ms` 已包含在 `gpu_csa_attn_ms` 内。`gpu_boundary_ms` 包含归一化和部分通信。`gpu_mlp_ms` 覆盖 MLP 调用。CPU 和 GPU 时间有重叠，不能将各项相加估算可回收步时。
 
 可单独检查开启 KV 预取的影响，仍然只跑 G。保留相同档位与 seed 顺序以便配对。
 

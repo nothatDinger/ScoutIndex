@@ -7,7 +7,10 @@ from pathlib import Path
 from typing import NamedTuple
 
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.dsv4.decode_config import index_numa_nodes
+from sglang.srt.layers.attention.dsv4.decode_config import (
+    c4_in_graph_enabled,
+    index_numa_nodes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -102,15 +105,8 @@ def index_placement() -> IndexPlacement | None:
 
     from sglang.srt.runtime_context import get_parallel
 
-    if not (
-        envs.SGLANG_DSV4_CPU_INDEXER_PIN_CORES.get()
-        and envs.SGLANG_INDEX_LAYER_AHEAD.get()
-        and envs.SGLANG_DSV4_C4_INDEX_GRAPH_MODE.get() == "in_graph"
-        and envs.SGLANG_DEBUG_INDEX_AHEAD_SCORING.get() in ("auto", "target_main")
-    ):
-        raise ValueError(
-            "Explicit C4 NUMA placement requires pinned in_graph layer-ahead scoring"
-        )
+    if not (envs.SGLANG_DSV4_CPU_INDEXER_PIN_CORES.get() and c4_in_graph_enabled()):
+        raise ValueError("Explicit C4 NUMA placement requires pinned in_graph scoring")
     rank, size = 0, 1
     if torch.distributed.is_initialized():
         parallel = get_parallel()

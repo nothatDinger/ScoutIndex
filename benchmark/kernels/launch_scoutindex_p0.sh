@@ -25,7 +25,7 @@ except ValueError as exc:
     sys.exit(str(exc))
 PY
 export SGLANG_DISABLE_DSV4_C4_INDEX_OFFLOAD=0
-export SGLANG_INDEX_LAYER_AHEAD=1
+export SGLANG_INDEX_LAYER_AHEAD=0
 export SGLANG_DEBUG_INDEX_AHEAD_SCORING=target_main
 export SGLANG_DSV4_C4_INDEX_GRAPH_MODE=in_graph
 export SGLANG_DSV4_C4_FIRST_CSA_GPU=1

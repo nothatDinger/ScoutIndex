@@ -15,6 +15,14 @@ def _is_pd_prefill() -> bool:
     )
 
 
+def c4_in_graph_enabled() -> bool:
+    """The mailbox schedule is independent of the source of the query."""
+    return (
+        envs.SGLANG_DSV4_C4_INDEX_GRAPH_MODE.get() == "in_graph"
+        and envs.SGLANG_DEBUG_INDEX_AHEAD_SCORING.get() in ("auto", "target_main")
+    )
+
+
 def c4_kv_prefetch_enabled() -> bool:
     """Do not allocate C4 prefetch resources on a PD prefill worker."""
     return not _is_pd_prefill() and envs.SGLANG_DSV4_C4_KV_PREFETCH.get()

@@ -38,6 +38,7 @@ from sglang.kernels.ops.kvcache.dsv4_c128_cleanup import (
 from sglang.kernels.ops.kvcache.dsv4_main_kv_store import NopeFp8RopeBf16Pack
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsv4.decode_config import c4_in_graph_enabled
 from sglang.srt.layers.attention.hip_flash_mla import resolve_hip_flashmla_backend
 from sglang.srt.mem_cache.base_hisparse_memory_pool import (
     HiSparseDevicePoolMappingMixin,
@@ -577,9 +578,7 @@ def use_first_csa_gpu(device) -> bool:
     """Only C4 offload on CUDA supports a mixed GPU/host index pool."""
     return (
         envs.SGLANG_DSV4_C4_FIRST_CSA_GPU.get()
-        and envs.SGLANG_INDEX_LAYER_AHEAD.get()
-        and envs.SGLANG_DSV4_C4_INDEX_GRAPH_MODE.get() == "in_graph"
-        and envs.SGLANG_DEBUG_INDEX_AHEAD_SCORING.get() in ("auto", "target_main")
+        and c4_in_graph_enabled()
         and not _is_hip
         and torch.device(device).type == "cuda"
     )

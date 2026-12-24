@@ -101,7 +101,7 @@ def _index_worker(device: torch.device):
 
 @dataclass
 class IndexPrediction:
-    """One decode batch's handoff from an indexed layer to its successor."""
+    """Query operands retained until TopK, possibly across two indexed layers."""
 
     layer_id: int
     # Hold the projected tensors through the consumer's graph segment. In
@@ -133,6 +133,11 @@ class _MailboxStep(NamedTuple):
     seq: int
     has_scored: bool
     page_table: torch.Tensor
+
+
+# A CPU-resident first CSA kicks the worker in its TopK callback. Only
+# layer-ahead execution already has the first mailbox query at that point.
+_MailboxStart = tuple[int, tuple["IndexerQuery", torch.Tensor] | None]
 
 
 class _QueryStage(NamedTuple):
@@ -346,6 +351,7 @@ class CPUDecodeIndexer:
         self.use_avx512_topk = use_avx512_topk
         self.use_batch = use_batch
         self.page_size = page_size
+        self.layer_ahead = envs.SGLANG_INDEX_LAYER_AHEAD.get()
         self.ahead_scoring = envs.SGLANG_DEBUG_INDEX_AHEAD_SCORING.get()
         if self.ahead_scoring == "auto":
             self.ahead_scoring = default_ahead_scoring
@@ -381,7 +387,7 @@ class CPUDecodeIndexer:
         physical_cores = (
             configured == 0
             and default_ahead_scoring == "target_main"
-            and envs.SGLANG_INDEX_LAYER_AHEAD.get()
+            and self.layer_ahead
         )
         placement = index_placement() if self._time_c4 else None
         if placement is not None:
@@ -764,6 +770,18 @@ class CPUDecodeIndexer:
         batch.index_prediction = prediction
         return stage_args if stage_with_topk else None
 
+    def current_layer_slot(self, layer_id: int) -> int | None:
+        """Only the first CSA bootstraps the workspace. Later CSAs publish in order."""
+        if self._in_graph_ws is None:
+            return None
+        # compress_layer_id is local to the PP stage and skips non-CSA layers.
+        ordinal = self._in_graph_pool.layer_mapping[layer_id].compress_layer_id
+        if ordinal == 0:
+            return None
+        slot = ordinal - 1
+        assert self._in_graph_ws.layer_ids[slot] == layer_id
+        return slot
+
     def local_prediction_slice(self, rows: int) -> slice | None:
         # The CPU-first bootstrap still stages a global query via a callback.
         # Gate on static bucket dimensions only, so every TP peer agrees.
@@ -791,11 +809,7 @@ class CPUDecodeIndexer:
         slot_idx: int,
         stage_in_graph: bool,
         local_projection: bool = False,
-    ) -> tuple[IndexerQuery, torch.Tensor, int] | None:
-        ws = self._in_graph_ws
-        assert ws is not None, (
-            "in_graph workspace not initialized before predict_in_graph"
-        )
+    ) -> _MailboxStart | None:
         prediction = IndexPrediction(
             layer_id,
             (q, weights),
@@ -805,29 +819,34 @@ class CPUDecodeIndexer:
             mailbox_slot=slot_idx,
             global_rows=out_shape[0] if local_projection else None,
         )
-        if stage_in_graph:
-            rows = slice(0, out_shape[0])
-            shard = self._shard_for(out_shape[0])
-            if shard is not None:
-                rows = shard.local_rows(out_shape[0])
-            if local_projection:
-                assert shard is not None
-                rows = slice(0, rows.stop - rows.start)
-                assert weights.shape[0] == rows.stop
-                assert (q[0] if isinstance(q, tuple) else q).shape[0] == rows.stop
-            ws.projection_rows[slot_idx] = weights.shape[0]
-            prediction.d2h_done = ws.stage_query_d2h(
-                slot_idx,
-                q,
-                weights,
-                rows,
-                record_stream=(get_breakable_capture_recorder() is None),
-                emit_event=True,
-            )
-            batch.index_prediction = prediction
-            return None
         batch.index_prediction = prediction
-        return (q, weights, int(num_reqs))
+        if stage_in_graph:
+            self.stage_query_in_graph(prediction, out_shape[0])
+            return None
+        return int(num_reqs), (q, weights)
+
+    def stage_query_in_graph(self, query: IndexPrediction, num_rows: int) -> None:
+        """Publish Q and weights on the capture's copy stream, before the K writer."""
+        ws = self._in_graph_ws
+        slot = query.mailbox_slot
+        assert ws is not None and slot is not None and query.operands is not None
+        q, weights = query.operands
+        shard = self._shard_for(num_rows)
+        rows = shard.local_rows(num_rows) if shard is not None else slice(0, num_rows)
+        if query.global_rows is not None:
+            assert shard is not None and query.global_rows == num_rows
+            rows = slice(0, rows.stop - rows.start)
+            assert weights.shape[0] == rows.stop
+            assert (q[0] if isinstance(q, tuple) else q).shape[0] == rows.stop
+        ws.projection_rows[slot] = weights.shape[0]
+        query.d2h_done = ws.stage_query_d2h(
+            slot,
+            q,
+            weights,
+            rows,
+            record_stream=(get_breakable_capture_recorder() is None),
+            emit_event=True,
+        )
 
     def write_topk(
         self,
@@ -838,7 +857,7 @@ class CPUDecodeIndexer:
         weight_scale: float,
         prediction: IndexPrediction | None = None,
         next_query: _QueryStage | None = None,
-        in_graph_stage0: tuple[IndexerQuery, torch.Tensor, int] | None = None,
+        mailbox_start: _MailboxStart | None = None,
     ) -> None:
         shard = self._shard_for(out.size(0))
         local = (
@@ -853,7 +872,7 @@ class CPUDecodeIndexer:
             weight_scale=weight_scale,
             prediction=prediction,
             next_query=next_query,
-            in_graph_stage0=in_graph_stage0,
+            mailbox_start=mailbox_start,
         )
         if prediction is not None:
             prediction.operands = None
@@ -862,8 +881,9 @@ class CPUDecodeIndexer:
             # in the GPU segment that consumes the host TopK.
             shard.gather_into(out, local)
 
-    def prefetch_next_csa(self, batch, coordinator, lengths: torch.Tensor) -> None:
-        prediction = batch.index_prediction
+    def prefetch_csa(
+        self, prediction: IndexPrediction, batch, coordinator, lengths: torch.Tensor
+    ) -> None:
         ws = self._in_graph_ws
         assert ws is not None and prediction.mailbox_slot is not None
         slot = prediction.mailbox_slot
@@ -886,7 +906,6 @@ class CPUDecodeIndexer:
         out: torch.Tensor,
         *,
         prediction: IndexPrediction,
-        is_last_csa: bool,
     ) -> None:
         from sglang.kernels.ops.attention.dsv4.c4_tail_merge import (
             c4_wait_and_tail_merge,
@@ -896,6 +915,7 @@ class CPUDecodeIndexer:
         assert ws is not None and prediction.mailbox_slot is not None
         assert prediction.operands is not None
         slot_idx = prediction.mailbox_slot
+        is_last_csa = slot_idx == ws.num_layers - 1
         q, weights = prediction.operands
         main_stream = get_current_stream(out.device)
         wait_query = prediction.d2h_done is not None or is_last_csa
@@ -968,7 +988,7 @@ class CPUDecodeIndexer:
         weight_scale: float,
         prediction: IndexPrediction | None = None,
         next_query: _QueryStage | None = None,
-        in_graph_stage0: tuple[IndexerQuery, torch.Tensor, int] | None = None,
+        mailbox_start: _MailboxStart | None = None,
     ) -> None:
         if prediction is None:
             pending, self.pending = self.pending, None
@@ -984,8 +1004,8 @@ class CPUDecodeIndexer:
             writes_done = timing.writer
             self._sample.used.append(timing)
             timing.data["predicted"] = prediction is not None
-            timing.data["staged_next"] = (
-                next_query is not None or in_graph_stage0 is not None
+            timing.data["staged_next"] = next_query is not None or (
+                mailbox_start is not None and mailbox_start[1] is not None
             )
             timing.data["threads"] = self.num_threads
             started = perf_counter_ns()
@@ -1001,16 +1021,15 @@ class CPUDecodeIndexer:
         # can now score a full row as soon as the actual key writes are visible.
         pending.publish_writes(writes_done)
         ws_step = None
-        if in_graph_stage0 is not None:
-            s0_q, s0_w, s0_num_reqs = in_graph_stage0
-            ws_step = self._prepare_mailbox_step(s0_num_reqs)
+        if mailbox_start is not None:
+            num_reqs, first_query = mailbox_start
+            ws_step = self._prepare_mailbox_step(num_reqs)
             ws = self._in_graph_ws
-            if ws_step.has_scored:
+            if ws_step.has_scored and first_query is not None:
                 assert ws is not None
                 ws.stage_query_d2h(
                     0,
-                    s0_q,
-                    s0_w,
+                    *first_query,
                     self.row_slice,
                     record_stream=True,
                     emit_event=False,
@@ -1089,7 +1108,11 @@ class CPUDecodeIndexer:
             if gpu_first is not None:
                 gpu_first.copied.record()
             self._sample.in_graph_reader = partial(
-                ws.collect_timing, step.seq, self.num_threads, gpu_first=gpu_first
+                ws.collect_timing,
+                step.seq,
+                self.num_threads,
+                gpu_first=gpu_first,
+                layer_ahead=self.layer_ahead,
             )
         pool = self._in_graph_pool
         if pool is not None and hasattr(pool, "wait_layer_transfer"):
@@ -1958,6 +1981,7 @@ class _C4MailboxWorkspace:
         probe_end_event: torch.cuda.Event,
         *,
         gpu_first=None,
+        layer_ahead: bool,
     ) -> tuple[list[dict[str, Any]], float, dict[str, Any]]:
         self.worker.wait_step(step_seq)
         host_stats = self.plan.layer_stats()
@@ -1986,7 +2010,7 @@ class _C4MailboxWorkspace:
                 dict(
                     gpu_first.data,
                     predicted=False,
-                    staged_next=True,
+                    staged_next=layer_ahead,
                     threads=num_threads,
                     gpu_resident=True,
                     preceding_ms=lead_ms + gpu_ms,
@@ -2039,8 +2063,8 @@ class _C4MailboxWorkspace:
                 )
                 entry["tail_merge_ms"] = h2d_ms
             entry.update(
-                predicted=True,
-                staged_next=(p < self.num_layers - 1),
+                predicted=layer_ahead,
+                staged_next=layer_ahead and p < self.num_layers - 1,
                 compact_rows=compact_rows,
                 threads=num_threads,
                 next_stage_ms=0.0,

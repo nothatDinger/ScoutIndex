@@ -121,7 +121,7 @@ class TestC4CPUIndexer(unittest.TestCase):
         host = torch.empty(320, 132, dtype=torch.uint8)
         with (
             envs.SGLANG_DSV4_CPU_INDEXER_NUMA_NODES.override("1"),
-            envs.SGLANG_INDEX_LAYER_AHEAD.override(True),
+            envs.SGLANG_INDEX_LAYER_AHEAD.override(False),
             envs.SGLANG_DSV4_CPU_INDEXER_PIN_CORES.override(True),
             envs.SGLANG_DSV4_C4_INDEX_GRAPH_MODE.override("in_graph"),
             envs.SGLANG_DSV4_C4_FIRST_CSA_GPU.override(False),
@@ -306,7 +306,7 @@ class TestC4CPUIndexer(unittest.TestCase):
         timers.ratios[2] = 4
         self.assertEqual(host[1], 1)
         stamps = host[8:].view(3, -1)
-        stamps[2] = torch.tensor([1, 2, 8, 9, 12, 13, 3, 4, 0, 0]) * 1000000
+        stamps[2] = torch.tensor([1, 2, 8, 9, 12, 13, 3, 4, 0, 0, 5, 7]) * 1000000
         # An intervening unprobed replay must not erase the pending sample.
         timers.begin(None)
         self.assertEqual(host[1], 0)
@@ -314,6 +314,7 @@ class TestC4CPUIndexer(unittest.TestCase):
         self.assertEqual(record["attention_ms"], 6)
         self.assertEqual(record["mlp_ms"], 3)
         self.assertEqual(record["predict_ms"], 1)
+        self.assertEqual(record["index_query_ms"], 2)
         self.assertNotIn("index_compress_ms", record)
 
     def test_tp_local_prediction_stages_and_merges_each_row_once(self):
@@ -324,6 +325,7 @@ class TestC4CPUIndexer(unittest.TestCase):
             cpu = CPUDecodeIndexer(64)
         group = Mock()
         ws = Mock(
+            num_layers=2,
             projection_rows=[0],
             hist_indices_dev=[None],
             hist_scores_dev=[None],
@@ -371,15 +373,113 @@ class TestC4CPUIndexer(unittest.TestCase):
                         "sglang.kernels.ops.attention.dsv4.c4_tail_merge.c4_wait_and_tail_merge"
                     ) as merge,
                 ):
-                    cpu.write_topk_in_graph(
-                        out, prediction=prediction, is_last_csa=False
-                    )
+                    cpu.write_topk_in_graph(out, prediction=prediction)
                 self.assertIs(merge.call_args.kwargs["q"], q)
                 self.assertIs(merge.call_args.kwargs["weights"], q)
                 gathered, local = group.all_gather_into_tensor.call_args.args
                 self.assertEqual(len(local), (size + 3) // 4)
                 self.assertEqual(len(gathered), 4 * len(local))
             self.assertTrue(torch.equal(torch.cat(seen), expected))
+
+    def test_current_layer_local_projection_keeps_global_writer_and_gather(self):
+        from sglang.srt.layers.attention.dsv4 import cpu_indexer
+        from sglang.srt.layers.attention.dsv4.indexer import C4Indexer
+        from sglang.srt.layers.attention.dsv4.row_shard import RowShard
+        from sglang.srt.layers.linear import ReplicatedLinear
+
+        # Last TP rank gets two real rows and one padding row in the gather.
+        rows = 11
+        positions = torch.arange(rows)
+        x = positions[:, None].float()
+        q_lora = x + 100
+        raw = torch.empty(rows, 1, dtype=torch.int32)
+        with (
+            envs.SGLANG_INDEX_LAYER_AHEAD.override(False),
+            envs.SGLANG_DSV4_C4_LOCAL_PREDICTION.override(True),
+        ):
+            meta = PagedIndexerMetadata(
+                256,
+                64,
+                raw,
+                torch.zeros(rows, dtype=torch.int32),
+                True,
+                cpu_decode=True,
+            )
+        cpu = meta.cpu_indexer
+        group = Mock()
+        cpu.row_shard = RowShard(group=group, rank=3, world=4, row_align=1)
+        cpu._gpu_first_spec = (7, rows, 1)
+        cpu._in_graph_ws = Mock(
+            layer_ids=(13, 15),
+            num_layers=2,
+            projection_rows=[rows, rows],
+            hist_indices_dev=[None],
+            hist_scores_dev=[None],
+            kv_payload_dev=[None],
+            effective_weight_scale=[1.0],
+        )
+        backend = C4IndexerBackendMixin()
+        backend.token_to_kv_pool = cpu._in_graph_pool = SimpleNamespace(
+            gpu_csa_layer_id=7, layer_mapping={13: DeepSeekV4LayerItem(4, 1)}
+        )
+        backend.forward_metadata = SimpleNamespace(
+            indexer_metadata=meta,
+            core_metadata=SimpleNamespace(
+                positions=positions,
+                c4_sparse_page_indices=raw,
+                c4_sparse_raw_indices=None,
+            ),
+        )
+        backend.hisparse_coordinator = Mock(
+            raw_indices_buffer=raw, c4_prefetch_stream=None
+        )
+        indexer = Mock(
+            spec=C4Indexer,
+            layer_id=13,
+            use_fp4_indexer=False,
+            weight_scale=1.0,
+            compressor=object(),
+            wq_b=Mock(spec=ReplicatedLinear),
+            weights_proj=Mock(spec=ReplicatedLinear),
+        )
+        indexer.compute_weights.side_effect = lambda x, **_: x
+        indexer.compute_q.side_effect = lambda q, pos, w, quant: (q, w)
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE, req_pool_indices=positions
+        )
+        stream = Mock()
+        calls = Mock()
+        event = object()
+        cpu._in_graph_ws.stage_query_d2h = calls.copy_query
+        calls.copy_query.return_value = event
+        backend.forward_indexer_compressor = calls.write_keys
+        stream.wait_event = calls.join_copy
+        with (
+            patch.object(cpu_indexer, "get_current_stream", return_value=stream),
+            patch(
+                "sglang.kernels.ops.attention.dsv4.c4_tail_merge.c4_wait_and_tail_merge"
+            ) as merge,
+        ):
+            backend.forward_c4_indexer(x, q_lora, indexer, batch)
+        self.assertEqual(
+            [c[0] for c in calls.mock_calls], ["copy_query", "write_keys", "join_copy"]
+        )
+        stream.wait_event.assert_called_once_with(event)
+        self.assertIs(backend.forward_indexer_compressor.call_args.kwargs["x"], x)
+        torch.testing.assert_close(indexer.compute_q.call_args.args[1], positions[9:])
+        torch.testing.assert_close(merge.call_args.kwargs["q"], q_lora[9:])
+        torch.testing.assert_close(merge.call_args.kwargs["weights"], x[9:])
+        self.assertEqual(
+            cpu._in_graph_ws.stage_query_d2h.call_args.args[3], slice(0, 2)
+        )
+        self.assertEqual(cpu._in_graph_ws.projection_rows[0], 2)
+        self.assertEqual(group.all_gather_into_tensor.call_args.args[0].shape, (12, 1))
+        self.assertEqual(
+            backend.hisparse_coordinator.swap_in_selected_pages.call_args.kwargs[
+                "top_k_result"
+            ].shape,
+            raw.shape,
+        )
 
     def test_stage_clocks_leave_absent_stages_zero(self):
         stage = c4_timing.C4Stage
@@ -491,15 +591,16 @@ class TestC4CPUIndexer(unittest.TestCase):
         target.indexer.compute_q = Mock(return_value=(predicted_q, weights))
         target.predict_index_query = partial(MQALayer.predict_index_query, target)
         table = torch.tensor([[1, 2]], dtype=torch.int32)
-        meta = PagedIndexerMetadata(
-            256,
-            64,
-            table,
-            torch.tensor([65]),
-            True,
-            cpu_decode=True,
-            cpu_write_locs=torch.tensor([128]),
-        )
+        with envs.SGLANG_INDEX_LAYER_AHEAD.override(True):
+            meta = PagedIndexerMetadata(
+                256,
+                64,
+                table,
+                torch.tensor([65]),
+                True,
+                cpu_decode=True,
+                cpu_write_locs=torch.tensor([128]),
+            )
         buffers = {i: torch.zeros(3, 64 * 132, dtype=torch.uint8) for i in (1, 4)}
         for buf in buffers.values():
             buf[:, 64 * 128 :].view(torch.float32).fill_(1)
@@ -606,6 +707,7 @@ class TestC4CPUIndexer(unittest.TestCase):
             )
             lengths.zero_()
             with (
+                envs.SGLANG_INDEX_LAYER_AHEAD.override(True),
                 envs.SGLANG_DSV4_C4_INDEX_GRAPH_MODE.override(mode),
                 envs.SGLANG_DEBUG_INDEX_AHEAD_SCORING.override("target_main"),
                 bcg.use_breakable_capture_recorder(recorder),
@@ -1903,9 +2005,15 @@ class TestC4CPUIndexer(unittest.TestCase):
         "requires accelerator graphs and a mapped host allocation",
     )
     def test_decode_graph_replays_index_store_cpu_topk_and_gpu_consumer(self):
-        for mode in ("baseline", "split", "fused", "in_graph"):
+        schedules = [
+            (mode, True) for mode in ("baseline", "split", "fused", "in_graph")
+        ]
+        if torch.cuda.is_available() and not torch.version.hip:
+            schedules.append(("in_graph", False))
+        for mode, layer_ahead in schedules:
             with (
-                self.subTest(mode=mode),
+                self.subTest(mode=mode, layer_ahead=layer_ahead),
+                envs.SGLANG_INDEX_LAYER_AHEAD.override(layer_ahead),
                 envs.SGLANG_DSV4_C4_INDEX_GRAPH_MODE.override(mode),
                 envs.SGLANG_DEBUG_INDEX_AHEAD_SCORING.override("target_main"),
             ):
@@ -1969,6 +2077,7 @@ class TestC4CPUIndexer(unittest.TestCase):
         )
         backend = C4IndexerBackendMixin()
         backend.token_to_kv_pool = SimpleNamespace(
+            sources_by_ratio={4: [0, 1]},
             layer_mapping=[DeepSeekV4LayerItem(4, i) for i in range(2)],
             get_host_index_k_buffers=pool.get_host_buffers,
         )
@@ -1979,9 +2088,9 @@ class TestC4CPUIndexer(unittest.TestCase):
             ].copy_(top_k_result),
         )
 
-        def prepare(skip_compressor, **_):
+        def prepare(skip_compressor, x, q_lora, **_):
             self.assertTrue(skip_compressor)
-            return q.to(FP8_DTYPE), weights.clone()
+            return q_lora.to(FP8_DTYPE), x.clone()
 
         backend._forward_prepare_normal = prepare
         backend.forward_indexer_compressor = lambda layer_id, **_: (
@@ -1998,7 +2107,11 @@ class TestC4CPUIndexer(unittest.TestCase):
             indexer=indexers[1],
             predict_index_query=lambda x, positions: (q.to(FP8_DTYPE), weights.clone()),
         )
-        indexers[0].next_index_attention = lambda: target
+        layer_ahead = envs.SGLANG_INDEX_LAYER_AHEAD.get()
+        if layer_ahead:
+            indexers[0].next_index_attention = lambda: target
+        second_q = q if layer_ahead else q.clone()
+        second_weights = weights if layer_ahead else weights.clone()
 
         def step():
             backend.forward_metadata = SimpleNamespace(
@@ -2015,8 +2128,8 @@ class TestC4CPUIndexer(unittest.TestCase):
             )
             # Both the same-layer and predicted writer events must belong to
             # the current replay, including replays after empty capture rows.
-            for indexer in indexers:
-                backend.forward_c4_indexer(q, q, indexer, batch)
+            backend.forward_c4_indexer(weights, q, indexers[0], batch)
+            backend.forward_c4_indexer(second_weights, second_q, indexers[1], batch)
 
         with patch(
             "sglang.srt.layers.attention.dsv4.indexer.get_global_indexer_capturer",
@@ -2057,6 +2170,17 @@ class TestC4CPUIndexer(unittest.TestCase):
             outputs.cpu().sort(dim=-1).values.tolist(),
             [[[9, 65], [-1, 0]], [[12, 65], [-1, 0]]],
         )
+        if not layer_ahead:
+            # Changing only the second CSA's input must leave the first TopK intact.
+            second_q[:, 1, 0] = 0
+            second_q[:, 1, 1] = 1
+            second_weights[:, 0] = 0
+            second_weights[:, 1] = 1
+            graph.replay()
+            self.assertEqual(
+                outputs.cpu().sort(dim=-1).values.tolist(),
+                [[[9, 65], [-1, 0]], [[14, 65], [-1, 0]]],
+            )
         # Only Q and the head weights change on this replay.
         q[:, 1, 0] = 0
         q[:, 1, 1] = 1
@@ -2648,7 +2772,7 @@ class TestC4CPUIndexer(unittest.TestCase):
                 side_effect=lambda shape, **kw: torch.empty(shape, dtype=kw["dtype"]),
             ),
             envs.SGLANG_DSV4_C4_FIRST_CSA_GPU.override(True),
-            envs.SGLANG_INDEX_LAYER_AHEAD.override(True),
+            envs.SGLANG_INDEX_LAYER_AHEAD.override(False),
         ):
             pool = DeepSeekV4IndexerPool(
                 256,
@@ -2682,7 +2806,15 @@ class TestC4CPUIndexer(unittest.TestCase):
             with self.subTest(gpu_first=gpu_first):
                 self._check_in_graph_21_csa(gpu_first=gpu_first, prefetch=True)
 
-    def _check_in_graph_21_csa(self, *, gpu_first, prefetch=False):
+    def test_current_layer_queries_preserve_mailbox_graph(self):
+        for gpu_first in (False, True):
+            for prefetch in (False, True):
+                with self.subTest(gpu_first=gpu_first, prefetch=prefetch):
+                    self._check_in_graph_21_csa(
+                        gpu_first=gpu_first, prefetch=prefetch, layer_ahead=False
+                    )
+
+    def _check_in_graph_21_csa(self, *, gpu_first, prefetch=False, layer_ahead=True):
         import sglang.srt.layers.attention.dsv4.cpu_indexer as cpu_idx_mod
         from sglang.kernels.ops.kvcache.dsv4_index_k_cache import index_key_views
         from sglang.srt.layers.attention.dsv4.cpu_indexer import (
@@ -2712,7 +2844,7 @@ class TestC4CPUIndexer(unittest.TestCase):
                     compressor=object(),
                 )
             )
-            if i:
+            if i and layer_ahead:
                 target = SimpleNamespace(
                     layer_id=2 * i,
                     indexer=layers[i],
@@ -2736,18 +2868,23 @@ class TestC4CPUIndexer(unittest.TestCase):
             layer = kw["layer_id"]
             self.assertEqual(layer, kw["slot_idx"] + 1)
             self.assertEqual(kw["rows"], slice(0, 1))
-            self.assertEqual(kw["q_ready"] is None, layer == 1 and not gpu_first)
+            self.assertEqual(
+                kw["q_ready"] is None, layer_ahead and layer == 1 and not gpu_first
+            )
             prefetched.append(layer)
             event = _FakeEvent()
             pending_prefetch[event] = layer
             return event
 
         inputs0 = inputs[0]
-        backend._forward_prepare_normal = Mock(return_value=(inputs0, weights))
+        backend._forward_prepare_normal = Mock(
+            side_effect=lambda x, q_lora, **_: (q_lora, x)
+        )
         backend._score_c4_indexer_on_device = Mock(side_effect=first_gpu_score)
         backend.forward_indexer_compressor = Mock()
         backend.token_to_kv_pool = SimpleNamespace(
             gpu_csa_layer_id=0 if gpu_first else None,
+            sources_by_ratio={4: [layer.layer_id for layer in layers]},
             layer_mapping={2 * i: DeepSeekV4LayerItem(4, i) for i in range(count)},
             get_host_index_k_buffers=lambda layer: (buffers[layer // 2], None),
             get_index_k_with_scale_buffer=lambda layer: buffers[layer // 2],
@@ -2756,7 +2893,9 @@ class TestC4CPUIndexer(unittest.TestCase):
             swap_in_selected_pages=lambda top_k_result, **_: top_k_result
         )
         batch = SimpleNamespace(
-            forward_mode=ForwardMode.DECODE, req_pool_indices=torch.tensor([0])
+            forward_mode=ForwardMode.DECODE,
+            req_pool_indices=torch.tensor([0]),
+            index_prediction=None,
         )
         core = SimpleNamespace(
             positions=torch.tensor([259]), c4_sparse_page_indices=outputs[0]
@@ -2944,6 +3083,7 @@ class TestC4CPUIndexer(unittest.TestCase):
         )
 
         with (
+            envs.SGLANG_INDEX_LAYER_AHEAD.override(layer_ahead),
             envs.SGLANG_DSV4_C4_INDEX_GRAPH_MODE.override("in_graph"),
             envs.SGLANG_DSV4_C4_TIMING_DIR.override("test"),
             envs.SGLANG_DEBUG_INDEX_AHEAD_SCORING.override("target_main"),
@@ -3007,10 +3147,17 @@ class TestC4CPUIndexer(unittest.TestCase):
                 )
                 for i, indexer in enumerate(layers):
                     core.c4_sparse_raw_indices = outputs[i]
-                    backend.forward_c4_indexer(weights, weights, indexer, batch)
+                    backend.forward_c4_indexer(
+                        weights, inputs[i] if i else inputs0, indexer, batch
+                    )
+                    if not layer_ahead:
+                        self.assertIsNone(batch.index_prediction)
                     self.assertNotIn(i, pending_prefetch.values())
             end_seg()
 
+            self.assertEqual(
+                backend._forward_prepare_normal.call_count, 1 if layer_ahead else count
+            )
             self.assertEqual(prefetched, list(range(1, count)) if prefetch else [])
             self.assertFalse(pending_prefetch)
             self.assertIsNone(batch.index_prediction)
@@ -3022,12 +3169,18 @@ class TestC4CPUIndexer(unittest.TestCase):
 
             for dim, length in ((0, 64), (1, 65), (0, 0)):
                 inputs.zero_()
-                inputs[..., dim] = 1
+                # Adjacent CSAs must disagree on TopK. Flip their live queries
+                # on the next replay without re-capturing the graph.
+                inputs[::2, ..., dim] = 1
+                inputs[1::2, ..., 1 - dim] = 1
                 lengths.fill_(length)
                 keys[-1, 2, 0, 1] = 8
                 outputs.fill_(-99)
                 graph.replay()
-                expected = [i + dim for i in range(count)] if length else [-1] * count
+                expected = [
+                    i + (dim if i % 2 == 0 else 1 - dim) if length else -1
+                    for i in range(count)
+                ]
                 if length == 65:
                     expected[-1] = 64
                 self.assertEqual(outputs.flatten().tolist(), expected)
@@ -3076,8 +3229,10 @@ class TestC4CPUIndexer(unittest.TestCase):
                             self.assertEqual(layer["prefetch_join_ms"] > 0, prefetch)
                             self.assertGreaterEqual(layer["d2h_wait_ms"], 0)
                             self.assertEqual(layer["tail_merge_ms"], layer["h2d_ms"])
-                        self.assertEqual(layer["predicted"], i > 0)
-                        self.assertEqual(layer["staged_next"], i < count - 1)
+                        self.assertEqual(layer["predicted"], layer_ahead and i > 0)
+                        self.assertEqual(
+                            layer["staged_next"], layer_ahead and i < count - 1
+                        )
                         self.assertEqual(layer["slots"], slots)
                         self.assertEqual(layer["k_wait_ms"], 0)
                         self.assertEqual(layer["deferred"], 0)

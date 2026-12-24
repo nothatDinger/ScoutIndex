@@ -551,14 +551,32 @@ def _is_eager_c4_extend(batch: ForwardBatch, metadata: PagedIndexerMetadata) -> 
     )
 
 
+def _replicated_index_projections(idx) -> bool:
+    # Avoid slicing the input to a collective or a different model's indexer.
+    return (
+        isinstance(idx, C4Indexer)
+        and not idx.use_fp4_indexer
+        and isinstance(idx.wq_b, ReplicatedLinear)
+        and isinstance(idx.weights_proj, ReplicatedLinear)
+    )
+
+
 def _replicated_prediction(target) -> bool:
-    # Avoid slicing an input to a collective or a different model's predictor.
-    idx = target.indexer
-    if not isinstance(idx, C4Indexer) or idx.use_fp4_indexer:
+    if not _replicated_index_projections(target.indexer):
         return False
     q_a = target.wqkv_a if target.fuse_wqa_wkv else target.wq_a
-    return all(
-        isinstance(m, ReplicatedLinear) for m in (q_a, idx.wq_b, idx.weights_proj)
+    return isinstance(q_a, ReplicatedLinear)
+
+
+def _current_csa_chain(pool, indexer) -> tuple[tuple[int, float, bool], ...]:
+    # The pool already lists the CSAs owned by this pipeline stage, in execution
+    # order. All C4 indexers share the model's head dimensions and key format.
+    layers = getattr(pool, "sources_by_ratio", {}).get(4, ())
+    if not layers or indexer.layer_id != layers[0]:
+        return ()
+    return tuple(
+        (layer_id, indexer.weight_scale, indexer.use_fp4_indexer)
+        for layer_id in layers[1:]
     )
 
 
@@ -581,6 +599,34 @@ def _collect_predicted_csa_chain(
         )
         ref = getattr(idx, "next_index_attention", None)
     return tuple(chain)
+
+
+def _c4_graph_schedule(
+    cpu_indexer, indexer, pool, device, *, mailbox_active: bool, has_target: bool
+) -> tuple[str, tuple[tuple[int, float, bool], ...]]:
+    """Choose the handoff at capture time. Only the first CSA builds a chain."""
+    if mailbox_active:
+        return "in_graph", ()
+    if cpu_indexer.ahead_scoring != "target_main":
+        return "baseline", ()
+    mode = envs.SGLANG_DSV4_C4_INDEX_GRAPH_MODE.get()
+    if mode not in ("baseline", "split", "fused", "in_graph"):
+        raise ValueError(
+            "SGLANG_DSV4_C4_INDEX_GRAPH_MODE expects baseline, split, fused or in_graph"
+        )
+    if mode == "in_graph":
+        chain = ()
+        if has_target:
+            chain = _collect_predicted_csa_chain(indexer)
+        elif not cpu_indexer.layer_ahead and not is_hip():
+            chain = _current_csa_chain(pool, indexer)
+        if chain and cpu_indexer.can_use_in_graph(pool, indexer.layer_id, device):
+            return "in_graph", chain
+        mode = "fused"
+    # Only predictions can piggyback on the previous layer's TopK callback.
+    if has_target and get_breakable_capture_recorder() is not None:
+        return mode, ()
+    return "baseline", ()
 
 
 class C4IndexerBackendMixin:
@@ -874,16 +920,41 @@ class C4IndexerBackendMixin:
         if positions.shape[0] != num_queries:
             positions = positions[:num_queries]
 
-        prediction = (
-            IndexPrediction.take(forward_batch, c4_indexer.layer_id)
-            if cpu_indexer is not None
-            else None
-        )
+        prediction = None
+        target_ref = None
+        slot = None
+        timers = None
+        if cpu_indexer is not None:
+            timers = cpu_indexer.model_timers
+            if cpu_indexer.layer_ahead:
+                prediction = IndexPrediction.take(forward_batch, c4_indexer.layer_id)
+                target_ref = getattr(c4_indexer, "next_index_attention", None)
+            else:
+                slot = cpu_indexer.current_layer_slot(c4_indexer.layer_id)
+
+        # Q-A is already normalized by this layer. Shard only the replicated
+        # Q-B and weight projections. The compressor still needs all rows.
+        local_rows = None
+        if slot is not None:
+            raw = core_metadata.c4_sparse_raw_indices
+            if (
+                q_lora_quant is None
+                and (raw is None or raw.size(0) == num_queries)
+                and _replicated_index_projections(c4_indexer)
+            ):
+                local_rows = cpu_indexer.local_prediction_slice(num_queries)
+            if timers is not None:
+                timers.mark(c4_indexer.layer_id, ModelMark.QUERY)
+        query_x = x
+        if local_rows is not None:
+            query_x = x[local_rows]
+            q_lora = q_lora[local_rows]
+            positions = positions[local_rows]
         if prediction is not None:
             q_indexer, weights = prediction.operands
         elif enable_multi_stream:
             q_indexer, weights = self._forward_prepare_multi_stream(
-                x=x,
+                x=query_x,
                 q_lora=q_lora,
                 c4_indexer=c4_indexer,
                 positions=positions,
@@ -895,7 +966,7 @@ class C4IndexerBackendMixin:
         else:
             assert q_lora_ready is None
             q_indexer, weights = self._forward_prepare_normal(
-                x=x,
+                x=query_x,
                 q_lora=q_lora,
                 c4_indexer=c4_indexer,
                 positions=positions,
@@ -904,7 +975,11 @@ class C4IndexerBackendMixin:
                 q_lora_quant=q_lora_quant,
             )
 
-        if prediction is not None and prediction.global_rows is not None:
+        if slot is not None and timers is not None:
+            timers.mark(c4_indexer.layer_id, ModelMark.AFTER_QUERY)
+        if local_rows is not None:
+            query_rows = num_queries
+        elif prediction is not None and prediction.global_rows is not None:
             query_rows = prediction.global_rows
         else:
             query_rows = (
@@ -936,41 +1011,35 @@ class C4IndexerBackendMixin:
         if cpu_indexer is not None:
             assert hisparse_decode and raw_indices is not None
             preshuffle = aiter_can_use_preshuffle_paged_mqa()
-            target_ref = getattr(c4_indexer, "next_index_attention", None)
-            in_graph_active = (
-                prediction is not None and prediction.mailbox_slot is not None
+            graph_mode, in_graph_chain = _c4_graph_schedule(
+                cpu_indexer,
+                c4_indexer,
+                token_to_kv_pool,
+                raw_indices.device,
+                mailbox_active=slot is not None
+                or (prediction is not None and prediction.mailbox_slot is not None),
+                has_target=target_ref is not None,
             )
-            in_graph_chain: tuple[tuple[int, float, bool], ...] = ()
-            graph_mode = "baseline"
-            if (
-                target_ref is not None or in_graph_active
-            ) and cpu_indexer.ahead_scoring == "target_main":
-                configured_mode = envs.SGLANG_DSV4_C4_INDEX_GRAPH_MODE.get()
-                if configured_mode not in ("baseline", "split", "fused", "in_graph"):
-                    raise ValueError(
-                        "SGLANG_DSV4_C4_INDEX_GRAPH_MODE expects baseline, split, "
-                        "fused or in_graph"
-                    )
-                if in_graph_active:
-                    graph_mode = "in_graph"
-                elif configured_mode == "in_graph" and target_ref is not None:
-                    in_graph_chain = _collect_predicted_csa_chain(c4_indexer)
-                    if in_graph_chain and cpu_indexer.can_use_in_graph(
-                        token_to_kv_pool, c4_indexer.layer_id, raw_indices.device
-                    ):
-                        graph_mode = "in_graph"
-                    elif get_breakable_capture_recorder() is not None:
-                        graph_mode = "fused"
-                elif (
-                    get_breakable_capture_recorder() is not None
-                    and target_ref is not None
-                ):
-                    graph_mode = configured_mode
-
             if graph_mode == "in_graph" or gpu_first:
                 num_reqs = forward_batch.req_pool_indices.numel()
                 target = target_ref() if target_ref is not None else None
-                if prediction is None and graph_mode == "in_graph":
+                mailbox_start = None
+                prefetch_query = None
+                if slot is not None:
+                    # Keep this handoff local to the CSA. The side stream publishes
+                    # Q before the writer, and the merge waits inside the graph.
+                    prediction = IndexPrediction(
+                        c4_indexer.layer_id,
+                        (q_indexer, weights),
+                        FP8_DTYPE,
+                        preshuffle,
+                        c4_indexer.weight_scale,
+                        mailbox_slot=slot,
+                        global_rows=query_rows if local_rows is not None else None,
+                    )
+                    cpu_indexer.stage_query_in_graph(prediction, raw_indices.size(0))
+                    prefetch_query = prediction
+                elif prediction is None and graph_mode == "in_graph":
                     stage_fn = (
                         cpu_indexer.bind_gpu_first_in_graph
                         if gpu_first
@@ -987,14 +1056,8 @@ class C4IndexerBackendMixin:
                         fp8_dtype=FP8_DTYPE,
                         preshuffle=preshuffle,
                     )
-                timers = cpu_indexer.model_timers
-                in_graph_stage0 = None
-                prefetch_next = (
-                    target is not None
-                    and graph_mode == "in_graph"
-                    and getattr(hisparse_coordinator, "c4_prefetch_stream", None)
-                    is not None
-                )
+                    if not gpu_first and not cpu_indexer.layer_ahead:
+                        mailbox_start = (num_reqs, None)
                 if target is not None and graph_mode == "in_graph":
                     # The previous CSA's input is replicated across attention TP.
                     # Only the next query is local. The writer, L0 and raw IDs
@@ -1017,7 +1080,7 @@ class C4IndexerBackendMixin:
                         )
                     if timers is not None:
                         timers.mark(c4_indexer.layer_id, ModelMark.AFTER_PREDICT)
-                    in_graph_stage0 = cpu_indexer.predict_in_graph(
+                    mailbox_start = cpu_indexer.predict_in_graph(
                         forward_batch,
                         target.layer_id,
                         pred_q,
@@ -1033,12 +1096,19 @@ class C4IndexerBackendMixin:
                         stage_in_graph=gpu_first or prediction is not None,
                         local_projection=rows is not None,
                     )
-                    if prefetch_next and in_graph_stage0 is None:
-                        cpu_indexer.prefetch_next_csa(
-                            forward_batch,
-                            hisparse_coordinator,
-                            indexer_metadata.compressed_seq_lens,
-                        )
+                    prefetch_query = forward_batch.index_prediction
+                prefetch = (
+                    prefetch_query is not None
+                    and getattr(hisparse_coordinator, "c4_prefetch_stream", None)
+                    is not None
+                )
+                if prefetch and mailbox_start is None:
+                    cpu_indexer.prefetch_csa(
+                        prefetch_query,
+                        forward_batch,
+                        hisparse_coordinator,
+                        indexer_metadata.compressed_seq_lens,
+                    )
                 if not skip_compressor:
                     if timers is not None:
                         timers.mark(c4_indexer.layer_id, ModelMark.COMPRESS)
@@ -1068,12 +1138,13 @@ class C4IndexerBackendMixin:
                         preshuffle=preshuffle,
                         weight_scale=c4_indexer.weight_scale,
                         prediction=None,
-                        in_graph_stage0=in_graph_stage0,
+                        mailbox_start=mailbox_start,
                     )
                     # CPU first CSA starts the mailbox in the Top-K callback.
                     # Only fork once this replay's sequence is live.
-                    if prefetch_next:
-                        cpu_indexer.prefetch_next_csa(
+                    if prefetch:
+                        cpu_indexer.prefetch_csa(
+                            prefetch_query,
                             forward_batch,
                             hisparse_coordinator,
                             indexer_metadata.compressed_seq_lens,
@@ -1082,7 +1153,6 @@ class C4IndexerBackendMixin:
                     cpu_indexer.write_topk_in_graph(
                         raw_indices,
                         prediction=prediction,
-                        is_last_csa=target is None,
                     )
             else:
                 if prediction is None:

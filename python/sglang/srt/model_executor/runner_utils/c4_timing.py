@@ -21,7 +21,7 @@ class C4Stage(IntEnum):
     SWAP = 6
 
     def offset(self, slot: int, end: bool = False) -> int:
-        # -1 is the first CSA, preceding the predicted mailbox slots.
+        # -1 is the first CSA, preceding the mailbox slots.
         return 8 + (slot + 1) * 8 + int(self) + int(end)
 
 
@@ -50,10 +50,12 @@ class ModelMark(IntEnum):
     AFTER_PREDICT = 7
     COMPRESS = 8
     AFTER_COMPRESS = 9
+    QUERY = 10
+    AFTER_QUERY = 11
 
 
 class C4ModelTiming:
-    """Main stream intervals. Prediction and index compression nest in attention.
+    """Main stream intervals. Query projection and index compression nest in attention.
 
     Use a separate mapped buffer so layers before the first CSA are observable.
     Graph nodes are present on *every* replay in this diagnostic mode.
@@ -94,6 +96,7 @@ class C4ModelTiming:
                 ("mlp_ms", ModelMark.MLP, ModelMark.AFTER_MLP),
                 ("mlp_finish_ms", ModelMark.AFTER_MLP, ModelMark.END),
                 ("predict_ms", ModelMark.PREDICT, ModelMark.AFTER_PREDICT),
+                ("index_query_ms", ModelMark.QUERY, ModelMark.AFTER_QUERY),
                 ("index_compress_ms", ModelMark.COMPRESS, ModelMark.AFTER_COMPRESS),
             ):
                 if 0 < ts[start] <= ts[end]:

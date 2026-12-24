@@ -2219,15 +2219,16 @@ class Envs:
     # Diagnostic control for predicted queries. All three modes stage the same Q
     # early. Only the thread and start time of its CPU history scoring change.
     SGLANG_DEBUG_INDEX_AHEAD_SCORING = EnvStr("auto")
-    # C4 target_main capture schedule: "in_graph" keeps all predicted CSAs in
+    # C4 target_main capture schedule: "in_graph" keeps mailbox-scored CSAs in
     # one graph segment via mapped host mailboxes and GPU live-slot tail merge;
     # "fused", "split" and "baseline" retain per-CSA host Top-K breaks.
     SGLANG_DSV4_C4_INDEX_GRAPH_MODE = EnvStr("in_graph")
-    # Independent experiments for HiSparse C4 lookahead decode.
+    # Independent experiments for HiSparse C4 decode.
     SGLANG_DSV4_C4_COMPACT_TAIL = EnvBool(False)
     SGLANG_DSV4_C4_FIRST_CSA_GPU = EnvBool(False)
     SGLANG_DSV4_C4_KV_PREFETCH = EnvBool(False)
     # Independent ScoutIndex decode experiments. Capture again when changing.
+    # Shard replicated query projections for both current and predicted Q.
     SGLANG_DSV4_C4_LOCAL_PREDICTION = EnvBool(False)
     SGLANG_DSV4_C4_MODEL_TIMING = EnvBool(False)
     SGLANG_DSV4_CPU_INDEXER_SHORT_LUT = EnvBool(False)

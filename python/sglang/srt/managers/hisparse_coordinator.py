@@ -48,7 +48,10 @@ else:
 
 from sglang.srt.configs.model_config import dsa_layer_skips_topk, is_deepseek_dsa
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.dsv4.decode_config import c4_kv_prefetch_enabled
+from sglang.srt.layers.attention.dsv4.decode_config import (
+    c4_in_graph_enabled,
+    c4_kv_prefetch_enabled,
+)
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -781,9 +784,7 @@ class HiSparseCoordinator:
             and not self.skip_io
             and not self.enable_prefetch
             and getattr(kvcache, "offload_c4_indexer", False)
-            and envs.SGLANG_INDEX_LAYER_AHEAD.get()
-            and envs.SGLANG_DSV4_C4_INDEX_GRAPH_MODE.get() == "in_graph"
-            and envs.SGLANG_DEBUG_INDEX_AHEAD_SCORING.get() in ("auto", "target_main")
+            and c4_in_graph_enabled()
         ):
             # Only this stream uses these buffers, reused in submission order.
             # Never alias the current layer's Top-K or attention slot table.
@@ -1575,7 +1576,7 @@ class HiSparseCoordinator:
         slot_idx: int,
         q_ready: torch.Event | None,
     ) -> torch.Event | None:
-        """Warm only this rank's rows of the next CSA's private attention KV.
+        """Warm only this rank's rows of the selected CSA's private attention KV.
 
         The regular swap after merge + TP gather remains authoritative. It
         resolves the reserved newest slot and fills misses from other ranks.

@@ -37,7 +37,7 @@ def model_totals(row):
         for field in ("attn_prepare_ms", "mlp_prepare_ms", "mlp_finish_ms"):
             totals["gpu_boundary_ms"] += layer[field]
         totals["gpu_mlp_ms"] += layer["mlp_ms"]
-        for field in ("predict_ms", "index_compress_ms"):
+        for field in ("predict_ms", "index_query_ms", "index_compress_ms"):
             if field in layer:
                 totals["gpu_" + field] += layer[field]
     return totals
@@ -179,8 +179,9 @@ def summarize(directory, bs, tp, skip):
         print(
             f"{len(model)} GPU layers by compression ratio {dict(Counter(layer['ratio'] for layer in model))}, "
             f"{sum('predict_ms' in layer for layer in model)} predictions, "
+            f"{sum('index_query_ms' in layer for layer in model)} current mailbox queries, "
             f"{sum('index_compress_ms' in layer for layer in model)} index compressions. "
-            "Both are included in attention. Boundary includes communication and normalization."
+            "These intervals are included in attention. Boundary includes communication and normalization."
         )
     if first.get("layers"):
         layers = first["layers"]
@@ -216,7 +217,9 @@ def summarize(directory, bs, tp, skip):
                 )
             if all("projection_rows" in s for s in scored):
                 counts = sorted({s["projection_rows"] for s in scored})
-                print(f"Prediction rows/rank {counts} for bucket {first['bucket']}")
+                print(
+                    f"Query projection rows/rank {counts} for bucket {first['bucket']}"
+                )
             for flag in ("short_lut", "pipelined", "fused_query"):
                 if all(flag in s for s in scored):
                     print(
